@@ -1,0 +1,58 @@
+# Semi-Supervised COD Configuration (DINOv2-Small + DPT, 2~4 GPUs)
+
+# Dataset settings
+dataset: cod
+data_root: /path/to/COD_Dataset
+nclass: 2
+crop_size: 518      # 37 * 14 (native DINOv2 patch_size=14 resolution)
+eval_size: 518
+scale_min: 0.75     # Context-preserving scale jitter for COD
+ignore_index: 255
+num_workers: 4
+
+# Optimization settings (Multi-GPU DDP: 2~4 GPUs)
+epochs: 80
+batch_size: 4               # Per GPU (x4 GPUs = 16 labeled + 16 unlabeled per step)
+supervised_batch_size: 8    # Per GPU for --method supervised
+supervised_nsample: 3636    # Align labeled-only iterations per epoch with 10% semi-supervised
+lr: 0.000005                # Backbone LR (5e-6); decoder uses lr * lr_multi = 2e-4
+lr_multi: 40.0
+weight_decay: 0.01
+ema_decay: 0.996
+
+# Base UniMatch-V2 settings
+model: dpt
+backbone: dinov2_small
+pretrained_path: ./pretrained/dinov2_small.pth
+lock_backbone: False
+conf_thresh: 0.95
+unsup_loss_weight: 1.0
+
+# Chapter 4 Semi-Supervised COD Modules (individually toggleable for ablations)
+# Labeled supervision: Boundary-weighted BCE + Foreground Weighted Soft IoU
+use_cod_loss: True
+boundary_weight: 5.0
+
+# Module 1: Foreground-Background Decoupled Dynamic Threshold (FreeMatch-inspired)
+use_dynamic_thresh: True
+thresh_ema: 0.99
+fg_thresh_init: 0.75
+bg_thresh_bounds: [0.92, 0.98]
+fg_thresh_bounds: [0.65, 0.88]
+fg_thresh_scale: 0.95
+thresh_warmup_iters: 200
+
+# Module 2: Lossless Dual-Rotation Consistency Pseudo-Label Purifier (CamoTeacher-inspired)
+use_rot_consistency: True
+rot_pixel_gamma: 2.0
+rot_min_inst_weight: 0.25
+
+# Module 3: Clean GT-Prototype Contrastive Boundary Regularizer (U2PL / PixCon-inspired)
+use_proto_contrast: True
+proj_dim: 64
+proto_ema: 0.99
+proto_temp: 0.2
+proto_ambig_low: 0.45
+proto_ambig_high: 0.92
+proto_max_samples: 2048
+proto_loss_weight: 0.1

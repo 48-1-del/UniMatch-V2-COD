@@ -27,6 +27,7 @@ class DPTHead(nn.Module):
         features=256, 
         use_bn=False, 
         out_channels=[256, 512, 1024, 1024],
+        proj_dim=0,
     ):
         super(DPTHead, self).__init__()
         
@@ -81,8 +82,19 @@ class DPTHead(nn.Module):
             nn.ReLU(True),
             nn.Conv2d(features, nclass, kernel_size=1, stride=1, padding=0)
         )
+
+        # Training-only projection head for clean-prototype boundary contrastive learning
+        # (never executed at inference time when return_feat=False -> zero inference overhead)
+        self.proj_head = None
+        if proj_dim and proj_dim > 0:
+            self.proj_head = nn.Sequential(
+                nn.Conv2d(features, features, kernel_size=1, bias=False),
+                nn.BatchNorm2d(features),
+                nn.ReLU(inplace=True),
+                nn.Conv2d(features, proj_dim, kernel_size=1, bias=True),
+            )
     
-    def forward(self, out_features, patch_h, patch_w):
+    def forward(self, out_features, patch_h, patch_w, return_feat=False):
         out = []
         for i, x in enumerate(out_features):
             x = x.permute(0, 2, 1).reshape((x.shape[0], x.shape[-1], patch_h, patch_w))
@@ -105,7 +117,9 @@ class DPTHead(nn.Module):
         path_1 = self.scratch.refinenet1(path_2, layer_1_rn)
         
         out = self.scratch.output_conv(path_1)
-        
+        if return_feat:
+            feat = self.proj_head(path_1) if self.proj_head is not None else path_1
+            return out, feat
         return out
 
 
@@ -117,6 +131,7 @@ class DPT(nn.Module):
         features=128, 
         out_channels=[96, 192, 384, 768], 
         use_bn=False,
+        proj_dim=0,
     ):
         super(DPT, self).__init__()
         
@@ -130,7 +145,14 @@ class DPT(nn.Module):
         self.encoder_size = encoder_size
         self.backbone = DINOv2(model_name=encoder_size)
         
-        self.head = DPTHead(nclass, self.backbone.embed_dim, features, use_bn, out_channels=out_channels)
+        self.head = DPTHead(
+            nclass,
+            self.backbone.embed_dim,
+            features,
+            use_bn,
+            out_channels=out_channels,
+            proj_dim=proj_dim,
+        )
         
         self.binomial = torch.distributions.binomial.Binomial(probs=0.5)
         
@@ -138,7 +160,7 @@ class DPT(nn.Module):
         for p in self.backbone.parameters():
             p.requires_grad = False
     
-    def forward(self, x, comp_drop=False):
+    def forward(self, x, comp_drop=False, return_feat=False):
         patch_h, patch_w = x.shape[-2] // 14, x.shape[-1] // 14
         
         features = self.backbone.get_intermediate_layers(
@@ -148,25 +170,24 @@ class DPT(nn.Module):
         if comp_drop:
             bs, dim = features[0].shape[0], features[0].shape[-1]
             
-            dropout_mask1 = self.binomial.sample((bs // 2, dim)).cuda() * 2.0
+            dropout_mask1 = self.binomial.sample((bs // 2, dim)).to(x.device) * 2.0
             dropout_mask2 = 2.0 - dropout_mask1
             dropout_prob = 0.5
             num_kept = int(bs // 2 * (1 - dropout_prob))
-            kept_indexes = torch.randperm(bs // 2)[:num_kept]
+            kept_indexes = torch.randperm(bs // 2, device=x.device)[:num_kept]
             dropout_mask1[kept_indexes, :] = 1.0
             dropout_mask2[kept_indexes, :] = 1.0
             
             dropout_mask = torch.cat((dropout_mask1, dropout_mask2))
             
-            features = (feature * dropout_mask.unsqueeze(1) for feature in features)
+            features = [feature * dropout_mask.unsqueeze(1) for feature in features]
             
-            out = self.head(features, patch_h, patch_w)
-            
+        if return_feat:
+            out, feat = self.head(features, patch_h, patch_w, return_feat=True)
             out = F.interpolate(out, (patch_h * 14, patch_w * 14), mode='bilinear', align_corners=True)
-            
-            return out
-        
-        out = self.head(features, patch_h, patch_w)
+            return out, feat
+
+        out = self.head(features, patch_h, patch_w, return_feat=False)
         out = F.interpolate(out, (patch_h * 14, patch_w * 14), mode='bilinear', align_corners=True)
         
         return out
