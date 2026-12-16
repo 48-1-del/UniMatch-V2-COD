@@ -1,27 +1,28 @@
-"""Chapter 4 Semi-Supervised COD Modules built on UniMatch-V2 (TPAMI 2025).
+"""Chapter 4 Semi-Supervised COD Modules (v2) built on UniMatch-V2 (TPAMI 2025).
 
-Three modular, independently ablatable non-COD-inspired components tailored to
-the specific failure modes of semi-supervised Camouflaged Object Detection:
+Three modular, independently ablatable non-COD-inspired components specifically
+calibrated for DINOv2 foundation backbones and Camouflaged Object Detection:
 
-1. DecoupledDynamicThreshold (FreeMatch-inspired):
-   Tracks class-specific EMA confidence statistics for camouflaged foreground vs.
-   background so camouflaged foreground targets (whose probabilities are naturally
-   lower than salient objects) are not filtered out by a rigid 0.95 threshold.
+1. DecoupledDynamicThreshold (FreeMatch-inspired, DINOv2-calibrated):
+   Maintains class-specific EMA thresholds with high purity bounds
+   (bg in [0.93, 0.96], fg in [0.86, 0.94]) so camouflaged foreground recall
+   improves without admitting noisy false positives, plus an ambiguous-band mask
+   for gentle soft-label consistency on uncertain boundary pixels.
 
-2. RotationConsistencyPurifier (CamoTeacher-inspired, lossless rot90):
-   Performs lossless 90/180/270-degree rotation consistency on the EMA teacher
-   without interpolation blur or black padding borders, producing (a) denoised
-   ensemble pseudo-labels, (b) pixel-wise reliability weights, and (c) instance-
-   wise quality weights to suppress confirmation bias.
+2. MultiViewConsistencyPurifier (In-distribution Flip + Multi-Scale Consistency):
+   Replaces out-of-distribution 90/180/270-degree rotations with in-distribution
+   horizontal-flip + multi-scale (0.85x, patch-14 aligned) dual-view consistency
+   on the EMA teacher, preserving DINOv2's upright semantic prior while producing
+   denoised ensemble pseudo-labels and relative pixel/instance reliability weights.
+   (Also supports legacy mode='rot90' via config for ablation comparisons.)
 
-3. CleanPrototypeContrastiveLoss (U2PL / PixCon-inspired):
-   Maintains contamination-free EMA foreground/background prototypes updated
-   STRICTLY from correctly classified labeled GT pixels, and regularizes ambiguous
-   boundary pixels on unlabeled strong views via temperature-scaled cosine
-   prototype alignment (zero extra inference cost).
+3. LocalPrototypeContrastiveLoss (Per-Image Local Foreground-Background Contrast):
+   Instead of collapsing all diverse camouflaged species/humans into one global
+   prototype vector, builds per-image local foreground and background prototypes
+   from high-confidence core regions and regularizes each image's ambiguous
+   boundary embeddings against its own surrounding background (zero inference cost).
 
-Also provides CODStructureLoss for clean labeled supervision (boundary-weighted
-CE + foreground weighted Soft IoU).
+Also provides a balanced CODStructureLoss (wbce + iou_weight * wiou) for labeled GT.
 """
 
 import random
@@ -32,16 +33,23 @@ import torch.nn.functional as F
 
 
 class CODStructureLoss(nn.Module):
-    """Boundary-weighted Cross-Entropy + Foreground Weighted Soft IoU for 2-class COD logits.
+    """Balanced boundary-weighted Cross-Entropy + Foreground Weighted Soft IoU.
 
-    Intended strictly for labeled ground-truth masks (do NOT apply spatial boundary
-    pooling across CutMix seams on noisy pseudo-labels).
+    Intended strictly for labeled ground-truth masks. Default weights
+    (boundary_weight=2.0, iou_weight=0.3) enhance F_beta^w and E_phi without
+    over-sharpening probabilities (preserving S_alpha) or overwhelming loss_u.
     """
 
-    def __init__(self, ignore_index: int = 255, boundary_weight: float = 5.0):
+    def __init__(
+        self,
+        ignore_index: int = 255,
+        boundary_weight: float = 2.0,
+        iou_weight: float = 0.3,
+    ):
         super().__init__()
         self.ignore_index = ignore_index
         self.boundary_weight = boundary_weight
+        self.iou_weight = iou_weight
 
     def forward(self, logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         valid = target != self.ignore_index
@@ -52,7 +60,6 @@ class CODStructureLoss(nn.Module):
         target_clean[~valid] = 0
         target_f = target_clean.float().unsqueeze(1)
 
-        # Boundary emphasis around true GT contours
         weit = 1.0 + self.boundary_weight * torch.abs(
             F.avg_pool2d(target_f, kernel_size=31, stride=1, padding=15) - target_f
         )
@@ -66,26 +73,25 @@ class CODStructureLoss(nn.Module):
         union = ((prob_fg + target_clean.float()) * weit).sum()
         wiou = 1.0 - (inter + 1.0) / (union - inter + 1.0)
 
-        return wbce + wiou
+        return wbce + self.iou_weight * wiou
 
 
 class DecoupledDynamicThreshold:
-    """Module 1: Foreground-Background Decoupled Dynamic Confidence Thresholding.
+    """Module 1: DINOv2-Calibrated Foreground-Background Decoupled Thresholding.
 
-    Maintains separate EMA confidence estimates (tau_bg, tau_fg) synchronized across
-    DDP ranks. Camouflaged objects typically exhibit lower peak confidence than the
-    background; decoupling thresholds preserves high foreground recall while keeping
-    background filtering strict to prevent false positives.
+    Keeps background filtering near UniMatch-V2's optimal 0.95 ([0.93, 0.96])
+    and sets a high-purity adaptive foreground threshold ([0.86, 0.94]) to lift
+    camouflaged recall without letting low-confidence false positives flood training.
     """
 
     def __init__(
         self,
         momentum: float = 0.99,
         bg_init: float = 0.95,
-        fg_init: float = 0.75,
-        bg_bounds=(0.92, 0.98),
-        fg_bounds=(0.65, 0.88),
-        fg_scale: float = 0.95,
+        fg_init: float = 0.90,
+        bg_bounds=(0.93, 0.96),
+        fg_bounds=(0.86, 0.94),
+        fg_scale: float = 0.97,
         warmup_iters: int = 200,
     ):
         self.momentum = momentum
@@ -99,7 +105,6 @@ class DecoupledDynamicThreshold:
 
     @torch.no_grad()
     def update(self, conf: torch.Tensor, mask: torch.Tensor, ignore_mask: torch.Tensor):
-        """Update EMA class confidence statistics using the current weak unlabeled batch."""
         valid = ignore_mask != 255
         bg_sel = valid & (mask == 0)
         fg_sel = valid & (mask == 1)
@@ -120,22 +125,19 @@ class DecoupledDynamicThreshold:
         bg_sum, bg_cnt, fg_sum, fg_cnt = stats.tolist()
         m = self.momentum
         if bg_cnt > 10.0:
-            batch_bg = bg_sum / bg_cnt
-            self.tau_bg = m * self.tau_bg + (1.0 - m) * batch_bg
+            self.tau_bg = m * self.tau_bg + (1.0 - m) * (bg_sum / bg_cnt)
         if fg_cnt > 10.0:
-            batch_fg = fg_sum / fg_cnt
-            self.tau_fg = m * self.tau_fg + (1.0 - m) * batch_fg
+            self.tau_fg = m * self.tau_fg + (1.0 - m) * (fg_sum / fg_cnt)
 
         self.step_count += 1
 
     def get_thresholds(self):
-        # Gradually ramp foreground threshold from lower bound during warmup
         bg_th = min(max(self.tau_bg, self.bg_bounds[0]), self.bg_bounds[1])
         fg_raw = self.tau_fg * self.fg_scale
         fg_th = min(max(fg_raw, self.fg_bounds[0]), self.fg_bounds[1])
         if self.warmup_iters > 0 and self.step_count < self.warmup_iters:
             alpha = self.step_count / float(self.warmup_iters)
-            fg_th = self.fg_bounds[0] + alpha * (fg_th - self.fg_bounds[0])
+            fg_th = self.fg_bounds[1] - alpha * (self.fg_bounds[1] - fg_th)
         return bg_th, fg_th
 
     def build_valid_mask(
@@ -145,6 +147,17 @@ class DecoupledDynamicThreshold:
         keep_bg = (mask == 0) & (conf >= bg_th)
         keep_fg = (mask == 1) & (conf >= fg_th)
         return (keep_bg | keep_fg) & (ignore_mask != 255)
+
+    def build_soft_mask(
+        self,
+        conf: torch.Tensor,
+        mask: torch.Tensor,
+        ignore_mask: torch.Tensor,
+        soft_low: float = 0.60,
+    ) -> torch.Tensor:
+        """Select medium-confidence uncertain pixels for gentle soft-label consistency."""
+        hard_valid = self.build_valid_mask(conf, mask, ignore_mask)
+        return (~hard_valid) & (conf >= soft_low) & (ignore_mask != 255)
 
     def state_dict(self):
         return {
@@ -159,51 +172,82 @@ class DecoupledDynamicThreshold:
         self.step_count = int(state.get('step_count', self.step_count))
 
 
-class RotationConsistencyPurifier:
-    """Module 2: Lossless Dual-Rotation Consistency Pseudo-Label Purification.
+class MultiViewConsistencyPurifier:
+    """Module 2: In-Distribution Multi-View Consistency Pseudo-Label Purifier.
 
-    Inspired by CamoTeacher (ECCV 2024), but uses exact lossless 90/180/270-degree
-    tensor rotations (`torch.rot90`) instead of arbitrary-angle affine warps, avoiding
-    interpolation blur and black-border artifacts.
+    Supports:
+    - mode='flip_scale' (default, recommended): horizontal flip + patch-14 aligned
+      multi-scale view (e.g. 0.85x), preserving upright semantic priors of DINOv2
+      while capturing multi-scale camouflaged cues without black borders.
+    - mode='rot90': lossless 90/180/270-degree rotation consistency (legacy).
 
     Outputs:
-    - probs_ens: [B, 2, H, W] ensemble pseudo-probabilities from original + rotated views
+    - probs_ens: [B, 2, H, W] ensemble pseudo-probabilities
     - pixel_weight: [B, H, W] pixel-wise consistency weight in (0, 1]
     - inst_weight: [B, 1, 1] instance-wise reliability weight in [min_inst_weight, 1.0]
     """
 
-    def __init__(self, pixel_gamma: float = 2.0, min_inst_weight: float = 0.25):
+    def __init__(
+        self,
+        pixel_gamma: float = 1.5,
+        min_inst_weight: float = 0.5,
+        mode: str = 'flip_scale',
+        aux_scale: float = 0.85,
+        patch_size: int = 14,
+    ):
         self.pixel_gamma = pixel_gamma
         self.min_inst_weight = min_inst_weight
+        self.mode = mode
+        self.aux_scale = aux_scale
+        self.patch_size = patch_size
 
     @torch.no_grad()
     def __call__(self, teacher_model: nn.Module, img_u_w: torch.Tensor):
-        k = random.choice((1, 2, 3))
-        img_rot = torch.rot90(img_u_w, k=k, dims=(-2, -1))
+        h, w = img_u_w.shape[-2], img_u_w.shape[-1]
 
         logits_orig = teacher_model(img_u_w)
-        logits_rot = teacher_model(img_rot)
         if isinstance(logits_orig, (tuple, list)):
             logits_orig = logits_orig[0]
-        if isinstance(logits_rot, (tuple, list)):
-            logits_rot = logits_rot[0]
-
         probs_orig = torch.softmax(logits_orig, dim=1)
-        probs_rot_aligned = torch.rot90(torch.softmax(logits_rot, dim=1), k=-k, dims=(-2, -1))
+
+        if self.mode == 'rot90':
+            k = random.choice((1, 2, 3))
+            img_aux = torch.rot90(img_u_w, k=k, dims=(-2, -1))
+            logits_aux = teacher_model(img_aux)
+            if isinstance(logits_aux, (tuple, list)):
+                logits_aux = logits_aux[0]
+            probs_aux_aligned = torch.rot90(torch.softmax(logits_aux, dim=1), k=-k, dims=(-2, -1))
+        else:
+            # In-distribution horizontal flip + patch-14 aligned multi-scale view
+            img_flip = torch.flip(img_u_w, dims=(-1,))
+            ps = self.patch_size
+            sh = max(ps, int(round(h * self.aux_scale / ps)) * ps)
+            sw = max(ps, int(round(w * self.aux_scale / ps)) * ps)
+            if sh != h or sw != w:
+                img_aux = F.interpolate(img_flip, size=(sh, sw), mode='bilinear', align_corners=True)
+            else:
+                img_aux = img_flip
+
+            logits_aux = teacher_model(img_aux)
+            if isinstance(logits_aux, (tuple, list)):
+                logits_aux = logits_aux[0]
+            probs_aux = torch.softmax(logits_aux, dim=1)
+            if sh != h or sw != w:
+                probs_aux = F.interpolate(probs_aux, size=(h, w), mode='bilinear', align_corners=True)
+            probs_aux_aligned = torch.flip(probs_aux, dims=(-1,))
 
         # 1. Denoised ensemble probability
-        probs_ens = 0.5 * (probs_orig + probs_rot_aligned)
+        probs_ens = 0.5 * (probs_orig + probs_aux_aligned)
 
-        # 2. Pixel-wise consistency weight (suppresses inconsistent boundary noise)
-        diff_fg = torch.abs(probs_orig[:, 1] - probs_rot_aligned[:, 1])  # [B, H, W]
+        # 2. Pixel-wise agreement weight
+        diff_fg = torch.abs(probs_orig[:, 1] - probs_aux_aligned[:, 1])
         pixel_weight = torch.exp(-self.pixel_gamma * diff_fg)
 
-        # 3. Instance-wise soft-Dice consistency across the two rotated views
+        # 3. Instance-wise soft-Dice reliability weight
         p1 = probs_orig[:, 1]
-        p2 = probs_rot_aligned[:, 1]
+        p2 = probs_aux_aligned[:, 1]
         inter = (p1 * p2).sum(dim=(1, 2))
         denom = p1.sum(dim=(1, 2)) + p2.sum(dim=(1, 2))
-        # When both views predict almost empty foreground, fall back to pixel agreement
         soft_dice = (2.0 * inter + 1.0) / (denom + 1.0)
         mean_agree = (1.0 - diff_fg.mean(dim=(1, 2))).clamp(0.0, 1.0)
         inst_score = torch.where(denom > 20.0, soft_dice, mean_agree)
@@ -212,79 +256,165 @@ class RotationConsistencyPurifier:
         return probs_ens, pixel_weight, inst_weight
 
 
-class CleanPrototypeContrastiveLoss(nn.Module):
-    """Module 3: Clean-Positive Prototype Memory Bank for Ambiguous Boundary Regularization.
+# Backward-compatible alias
+RotationConsistencyPurifier = MultiViewConsistencyPurifier
 
-    Inspired by U2PL (CVPR 2022) and PixCon (2026):
-    - Updates foreground/background class prototypes STRICTLY from labeled GT pixels
-      that the student already classifies correctly (zero pseudo-label contamination).
-    - Computes cosine prototype similarity on unlabeled strong-view embeddings at
-      decoder feature resolution and supervises ambiguous/boundary pixels with soft
-      detached teacher probabilities.
+
+class LocalPrototypeContrastiveLoss(nn.Module):
+    """Module 3: Intra-Image Local Prototype Contrastive Regularizer.
+
+    Avoids cross-species prototype collapse (e.g. forcing humans in CAMO and insects
+    in COD10K into a single global vector) by constructing per-image foreground and
+    background prototypes from each image's own high-confidence core regions:
+    - On labeled images: separates GT foreground vs. local surrounding background.
+    - On unlabeled images: pulls each image's ambiguous boundary embeddings toward
+      its own high-confidence local foreground/background prototypes.
+    Zero extra parameters or latency at inference time.
     """
 
     def __init__(
         self,
         feat_dim: int = 64,
-        momentum: float = 0.99,
         temperature: float = 0.2,
-        ambig_low: float = 0.45,
-        ambig_high: float = 0.92,
+        core_thresh: float = 0.90,
+        ambig_low: float = 0.50,
+        ambig_high: float = 0.95,
+        min_core_pixels: int = 16,
+        max_samples_per_image: int = 512,
+        # Unused legacy kwargs accepted silently for config backward compatibility
+        momentum: float = 0.99,
         max_samples_per_batch: int = 2048,
     ):
         super().__init__()
         self.feat_dim = feat_dim
-        self.momentum = momentum
         self.temperature = temperature
+        self.core_thresh = core_thresh
         self.ambig_low = ambig_low
         self.ambig_high = ambig_high
-        self.max_samples_per_batch = max_samples_per_batch
+        self.min_core_pixels = min_core_pixels
+        self.max_samples_per_image = max_samples_per_image
 
-        self.register_buffer('prototypes', torch.zeros(2, feat_dim))
-        self.register_buffer('initialized', torch.zeros(2, dtype=torch.bool))
-
-    @torch.no_grad()
-    def update_prototypes(
-        self, feat_l: torch.Tensor, pred_l: torch.Tensor, mask_l: torch.Tensor
-    ):
-        """Update clean prototypes using correctly classified labeled GT pixels only."""
-        h_f, w_f = feat_l.shape[-2], feat_l.shape[-1]
-        feat_norm = F.normalize(feat_l.detach(), dim=1)  # [B, D, h_f, w_f]
-
+    def forward_labeled(self, feat_l: torch.Tensor, mask_l: torch.Tensor) -> torch.Tensor:
+        """Intra-image local foreground-background prototype separation on labeled GT."""
+        b, d, h_f, w_f = feat_l.shape
+        feat_norm = F.normalize(feat_l, dim=1)
         mask_ds = F.interpolate(
             mask_l.unsqueeze(1).float(), size=(h_f, w_f), mode='nearest'
         ).squeeze(1).long()
-        pred_ds = F.interpolate(
-            pred_l.detach(), size=(h_f, w_f), mode='bilinear', align_corners=False
-        ).argmax(dim=1)
 
-        valid = mask_ds != 255
-        correct = (pred_ds == mask_ds) & valid
+        losses = []
+        for idx in range(b):
+            m = mask_ds[idx]
+            fg_mask = m == 1
+            bg_mask = m == 0
+            if int(fg_mask.sum().item()) < self.min_core_pixels or int(bg_mask.sum().item()) < self.min_core_pixels:
+                continue
 
-        for cls_id in (0, 1):
-            sel = correct & (mask_ds == cls_id)
-            if sel.any():
-                # [B, D, h, w] -> [N, D]
-                cls_feats = feat_norm.permute(0, 2, 3, 1)[sel]
-                sum_vec = cls_feats.sum(dim=0).double()
-                cnt = torch.tensor([float(cls_feats.shape[0])], dtype=torch.float64, device=feat_l.device)
+            f_hw = feat_norm[idx].permute(1, 2, 0)  # [h_f, w_f, D]
+            fg_feats = f_hw[fg_mask]
+            bg_feats = f_hw[bg_mask]
+
+            # Detached local prototypes for this specific image
+            c_bg = F.normalize(bg_feats.detach().mean(dim=0), dim=0)
+            c_fg = F.normalize(fg_feats.detach().mean(dim=0), dim=0)
+            protos = torch.stack([c_bg, c_fg], dim=0)  # [2, D]
+
+            # Sample balanced pixels near/inside foreground & background
+            n_fg = min(fg_feats.shape[0], self.max_samples_per_image // 2)
+            n_bg = min(bg_feats.shape[0], self.max_samples_per_image // 2)
+            fg_idx = torch.randperm(fg_feats.shape[0], device=feat_l.device)[:n_fg]
+            bg_idx = torch.randperm(bg_feats.shape[0], device=feat_l.device)[:n_bg]
+
+            sample_f = torch.cat([bg_feats[bg_idx], fg_feats[fg_idx]], dim=0)
+            sample_y = torch.cat(
+                [
+                    torch.zeros(n_bg, dtype=torch.long, device=feat_l.device),
+                    torch.ones(n_fg, dtype=torch.long, device=feat_l.device),
+                ],
+                dim=0,
+            )
+            sim_logits = torch.matmul(sample_f, protos.t()) / self.temperature
+            losses.append(F.cross_entropy(sim_logits, sample_y))
+
+        if not losses:
+            return feat_l.sum() * 0.0
+        return torch.stack(losses).mean()
+
+    def forward_unlabeled(
+        self,
+        feat_u: torch.Tensor,
+        probs_u_teacher: torch.Tensor,
+        ignore_mask: torch.Tensor,
+        pixel_weight: torch.Tensor = None,
+    ) -> torch.Tensor:
+        """Align each unlabeled image's ambiguous boundary pixels to its own local core prototypes."""
+        b, d, h_f, w_f = feat_u.shape
+        feat_norm = F.normalize(feat_u, dim=1)
+
+        probs_ds = F.interpolate(
+            probs_u_teacher.detach(), size=(h_f, w_f), mode='bilinear', align_corners=False
+        )
+        conf_ds, pseudo_ds = probs_ds.max(dim=1)
+        ignore_ds = F.interpolate(
+            ignore_mask.unsqueeze(1).float(), size=(h_f, w_f), mode='nearest'
+        ).squeeze(1).long()
+
+        # Morphological boundary band around pseudo-mask
+        fg_bin = (pseudo_ds == 1).float().unsqueeze(1)
+        dil = F.max_pool2d(fg_bin, kernel_size=5, stride=1, padding=2)
+        ero = -F.max_pool2d(-fg_bin, kernel_size=5, stride=1, padding=2)
+        boundary_band = (dil - ero).squeeze(1) > 0.5
+
+        pw_ds = None
+        if pixel_weight is not None:
+            pw_ds = F.interpolate(
+                pixel_weight.detach().unsqueeze(1), size=(h_f, w_f), mode='bilinear', align_corners=False
+            ).squeeze(1)
+
+        losses = []
+        for idx in range(b):
+            valid = ignore_ds[idx] != 255
+            core_bg = valid & (probs_ds[idx, 0] >= self.core_thresh)
+            core_fg = valid & (probs_ds[idx, 1] >= self.core_thresh)
+            if int(core_fg.sum().item()) < self.min_core_pixels or int(core_bg.sum().item()) < self.min_core_pixels:
+                continue
+
+            ambig = valid & (
+                ((conf_ds[idx] >= self.ambig_low) & (conf_ds[idx] < self.ambig_high))
+                | (boundary_band[idx] & (conf_ds[idx] >= self.ambig_low))
+            )
+            if not ambig.any():
+                continue
+
+            f_hw = feat_norm[idx].permute(1, 2, 0)  # [h_f, w_f, D]
+            c_bg = F.normalize(f_hw[core_bg].detach().mean(dim=0), dim=0)
+            c_fg = F.normalize(f_hw[core_fg].detach().mean(dim=0), dim=0)
+            protos = torch.stack([c_bg, c_fg], dim=0)
+
+            amb_f = f_hw[ambig]
+            amb_soft = probs_ds[idx].permute(1, 2, 0)[ambig]
+            amb_w = pw_ds[idx][ambig] if pw_ds is not None else None
+
+            if amb_f.shape[0] > self.max_samples_per_image:
+                sel = torch.randperm(amb_f.shape[0], device=feat_u.device)[: self.max_samples_per_image]
+                amb_f = amb_f[sel]
+                amb_soft = amb_soft[sel]
+                if amb_w is not None:
+                    amb_w = amb_w[sel]
+
+            sim_logits = torch.matmul(amb_f, protos.t()) / self.temperature
+            log_p = F.log_softmax(sim_logits, dim=1)
+            per_pix = -(amb_soft * log_p).sum(dim=1)
+            if amb_w is not None:
+                losses.append((per_pix * amb_w).sum() / amb_w.sum().clamp(min=1.0))
             else:
-                sum_vec = torch.zeros(self.feat_dim, dtype=torch.float64, device=feat_l.device)
-                cnt = torch.zeros(1, dtype=torch.float64, device=feat_l.device)
+                losses.append(per_pix.mean())
 
-            if dist.is_available() and dist.is_initialized():
-                dist.all_reduce(sum_vec, op=dist.ReduceOp.SUM)
-                dist.all_reduce(cnt, op=dist.ReduceOp.SUM)
+        if not losses:
+            return feat_u.sum() * 0.0
+        return torch.stack(losses).mean()
 
-            if cnt.item() >= 8.0:
-                mean_proto = F.normalize((sum_vec / cnt.item()).float(), dim=0)
-                if not self.initialized[cls_id]:
-                    self.prototypes[cls_id].copy_(mean_proto)
-                    self.initialized[cls_id] = True
-                else:
-                    updated = self.momentum * self.prototypes[cls_id] + (1.0 - self.momentum) * mean_proto
-                    self.prototypes[cls_id].copy_(F.normalize(updated, dim=0))
-
+    # Keep unified forward signature compatible with v1 callers
     def forward(
         self,
         feat_u: torch.Tensor,
@@ -292,62 +422,8 @@ class CleanPrototypeContrastiveLoss(nn.Module):
         ignore_mask: torch.Tensor,
         pixel_weight: torch.Tensor = None,
     ) -> torch.Tensor:
-        """Apply prototype alignment loss on ambiguous & boundary unlabeled pixels."""
-        if not bool(self.initialized.all().item()):
-            return feat_u.sum() * 0.0
+        return self.forward_unlabeled(feat_u, probs_u_teacher, ignore_mask, pixel_weight=pixel_weight)
 
-        h_f, w_f = feat_u.shape[-2], feat_u.shape[-1]
-        feat_norm = F.normalize(feat_u, dim=1)  # [B, D, h_f, w_f]
 
-        probs_ds = F.interpolate(
-            probs_u_teacher.detach(), size=(h_f, w_f), mode='bilinear', align_corners=False
-        )
-        conf_ds, pseudo_ds = probs_ds.max(dim=1)  # [B, h_f, w_f]
-        ignore_ds = F.interpolate(
-            ignore_mask.unsqueeze(1).float(), size=(h_f, w_f), mode='nearest'
-        ).squeeze(1).long()
-
-        # Detect morphological boundary band around pseudo-mask
-        fg_bin = (pseudo_ds == 1).float().unsqueeze(1)
-        dil = F.max_pool2d(fg_bin, kernel_size=5, stride=1, padding=2)
-        ero = -F.max_pool2d(-fg_bin, kernel_size=5, stride=1, padding=2)
-        boundary_band = ((dil - ero).squeeze(1) > 0.5)
-
-        # Target ambiguous pixels (neither garbage noise nor trivially confident interior)
-        # OR pixels lying on the camouflaged boundary band
-        ambig_mask = (
-            (ignore_ds != 255)
-            & (((conf_ds >= self.ambig_low) & (conf_ds < self.ambig_high)) | (boundary_band & (conf_ds >= self.ambig_low)))
-        )
-
-        if not ambig_mask.any():
-            return feat_u.sum() * 0.0
-
-        # Extract masked embeddings and soft targets
-        feats_flat = feat_norm.permute(0, 2, 3, 1)[ambig_mask]  # [N, D]
-        targets_soft = probs_ds.permute(0, 2, 3, 1)[ambig_mask]  # [N, 2]
-        if pixel_weight is not None:
-            pw_ds = F.interpolate(
-                pixel_weight.detach().unsqueeze(1), size=(h_f, w_f), mode='bilinear', align_corners=False
-            ).squeeze(1)
-            weights_flat = pw_ds[ambig_mask]
-        else:
-            weights_flat = None
-
-        n_pts = feats_flat.shape[0]
-        if n_pts > self.max_samples_per_batch:
-            idx = torch.randperm(n_pts, device=feat_u.device)[: self.max_samples_per_batch]
-            feats_flat = feats_flat[idx]
-            targets_soft = targets_soft[idx]
-            if weights_flat is not None:
-                weights_flat = weights_flat[idx]
-
-        # Cosine similarity against clean GT prototypes [2, D]
-        proto = self.prototypes.detach()  # [2, D]
-        sim_logits = torch.matmul(feats_flat, proto.t()) / self.temperature  # [M, 2]
-        log_probs = F.log_softmax(sim_logits, dim=1)
-        per_pixel_loss = -(targets_soft * log_probs).sum(dim=1)  # Soft cross-entropy
-
-        if weights_flat is not None:
-            return (per_pixel_loss * weights_flat).sum() / weights_flat.sum().clamp(min=1.0)
-        return per_pixel_loss.mean()
+# Backward-compatible alias
+CleanPrototypeContrastiveLoss = LocalPrototypeContrastiveLoss

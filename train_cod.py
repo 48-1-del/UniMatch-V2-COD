@@ -227,12 +227,13 @@ def main():
         for p in model_ema.parameters():
             p.requires_grad = False
 
-    # Losses & Chapter 4 modules
+    # Losses & Chapter 4 modules (v2)
     ignore_idx = cfg.get('ignore_index', 255)
     if use_cod_loss:
         criterion_l = CODStructureLoss(
             ignore_index=ignore_idx,
-            boundary_weight=cfg.get('boundary_weight', 5.0),
+            boundary_weight=cfg.get('boundary_weight', 2.0),
+            iou_weight=cfg.get('iou_weight', 0.3),
         ).to(device)
     else:
         criterion_l = nn.CrossEntropyLoss(ignore_index=ignore_idx).to(device)
@@ -243,31 +244,35 @@ def main():
         dyn_thresh = DecoupledDynamicThreshold(
             momentum=cfg.get('thresh_ema', 0.99),
             bg_init=cfg.get('conf_thresh', 0.95),
-            fg_init=cfg.get('fg_thresh_init', 0.75),
-            bg_bounds=tuple(cfg.get('bg_thresh_bounds', [0.92, 0.98])),
-            fg_bounds=tuple(cfg.get('fg_thresh_bounds', [0.65, 0.88])),
-            fg_scale=cfg.get('fg_thresh_scale', 0.95),
+            fg_init=cfg.get('fg_thresh_init', 0.90),
+            bg_bounds=tuple(cfg.get('bg_thresh_bounds', [0.93, 0.96])),
+            fg_bounds=tuple(cfg.get('fg_thresh_bounds', [0.86, 0.94])),
+            fg_scale=cfg.get('fg_thresh_scale', 0.97),
             warmup_iters=cfg.get('thresh_warmup_iters', 200),
         )
+    soft_u_weight = float(cfg.get('soft_boundary_weight', 0.25)) if use_dynamic_thresh else 0.0
+    soft_u_low = float(cfg.get('soft_boundary_low', 0.60))
 
     rot_purifier = None
     if use_rot_consist:
         rot_purifier = RotationConsistencyPurifier(
-            pixel_gamma=cfg.get('rot_pixel_gamma', 2.0),
-            min_inst_weight=cfg.get('rot_min_inst_weight', 0.25),
+            pixel_gamma=cfg.get('rot_pixel_gamma', 1.5),
+            min_inst_weight=cfg.get('rot_min_inst_weight', 0.5),
+            mode=cfg.get('purifier_mode', 'flip_scale'),
+            aux_scale=cfg.get('purifier_aux_scale', 0.85),
         )
 
     proto_contrast = None
     if use_proto_contrast:
         proto_contrast = CleanPrototypeContrastiveLoss(
             feat_dim=proj_dim,
-            momentum=cfg.get('proto_ema', 0.99),
             temperature=cfg.get('proto_temp', 0.2),
-            ambig_low=cfg.get('proto_ambig_low', 0.45),
-            ambig_high=cfg.get('proto_ambig_high', 0.92),
-            max_samples_per_batch=cfg.get('proto_max_samples', 2048),
+            core_thresh=cfg.get('proto_core_thresh', 0.90),
+            ambig_low=cfg.get('proto_ambig_low', 0.50),
+            ambig_high=cfg.get('proto_ambig_high', 0.95),
+            max_samples_per_image=cfg.get('proto_max_samples_per_img', 512),
         ).to(device)
-    proto_weight = float(cfg.get('proto_loss_weight', 0.1))
+    proto_weight = float(cfg.get('proto_loss_weight', 0.02))
     u_weight = float(cfg.get('unsup_loss_weight', 1.0))
 
     # Datasets & Loaders
@@ -350,7 +355,7 @@ def main():
         if dyn_thresh is not None and 'dyn_thresh' in ckpt:
             dyn_thresh.load_state_dict(ckpt['dyn_thresh'])
         if proto_contrast is not None and 'proto_contrast' in ckpt:
-            proto_contrast.load_state_dict(ckpt['proto_contrast'])
+            proto_contrast.load_state_dict(ckpt['proto_contrast'], strict=False)
         start_epoch = ckpt['epoch']
         previous_best = ckpt.get('previous_best', previous_best)
         previous_best_ema = ckpt.get('previous_best_ema', previous_best_ema)
@@ -497,23 +502,39 @@ def main():
                         valid_cm2 = (conf_u_w_cm2 >= cfg['conf_thresh']) & (ignore_cm2 != 255)
                         valid_orig = (conf_u_w >= cfg['conf_thresh']) & (ignore_mask != 255)
 
-                    # Pixel-wise weighted CE (no spatial pooling across CutMix seams!)
-                    w1 = rel_w_cm1 * valid_cm1.float()
-                    w2 = rel_w_cm2 * valid_cm2.float()
-                    loss_u_s1 = (criterion_u(pred_u_s1, mask_u_w_cm1) * w1).sum() / (
-                        (ignore_cm1 != 255).float().sum().clamp(min=1.0)
-                    )
-                    loss_u_s2 = (criterion_u(pred_u_s2, mask_u_w_cm2) * w2).sum() / (
-                        (ignore_cm2 != 255).float().sum().clamp(min=1.0)
-                    )
+                    # Relative pixel/instance weighting (mean-normalized over valid pixels so
+                    # unsupervised gradient magnitude is never starved relative to loss_x!)
+                    def _unsup_loss(pred_u, target_hard, probs_soft, rel_w_cm, valid_cm, ignore_cm):
+                        denom = (ignore_cm != 255).float().sum().clamp(min=1.0)
+                        if valid_cm.any():
+                            mean_rel = rel_w_cm[valid_cm].mean().clamp(min=0.5)
+                            w_hard = (rel_w_cm / mean_rel) * valid_cm.float()
+                        else:
+                            w_hard = valid_cm.float()
+                        loss_hard = (criterion_u(pred_u, target_hard) * w_hard).sum() / denom
+
+                        if dyn_thresh is not None and soft_u_weight > 0.0:
+                            soft_mask = dyn_thresh.build_soft_mask(
+                                probs_soft.max(dim=1)[0], target_hard, ignore_cm, soft_low=soft_u_low
+                            )
+                            if soft_mask.any():
+                                log_p = F.log_softmax(pred_u, dim=1)
+                                soft_ce = -(probs_soft.detach() * log_p).sum(dim=1)
+                                w_soft = rel_w_cm * soft_mask.float()
+                                loss_soft = (soft_ce * w_soft).sum() / denom
+                                return loss_hard + soft_u_weight * loss_soft
+                        return loss_hard
+
+                    loss_u_s1 = _unsup_loss(pred_u_s1, mask_u_w_cm1, probs_u_w_cm1, rel_w_cm1, valid_cm1, ignore_cm1)
+                    loss_u_s2 = _unsup_loss(pred_u_s2, mask_u_w_cm2, probs_u_w_cm2, rel_w_cm2, valid_cm2, ignore_cm2)
                     loss_u = 0.5 * (loss_u_s1 + loss_u_s2)
 
-                    # ---- Module 3: Clean GT-prototype contrastive regularization on ambiguous boundaries ----
+                    # ---- Module 3: Intra-image local prototype contrastive regularization ----
                     if proto_contrast is not None:
-                        proto_contrast.update_prototypes(feat_x, pred_x, mask_x)
-                        lc1 = proto_contrast(feat_u_s1, probs_u_w_cm1, ignore_cm1, pixel_weight=rel_w_cm1)
-                        lc2 = proto_contrast(feat_u_s2, probs_u_w_cm2, ignore_cm2, pixel_weight=rel_w_cm2)
-                        loss_c = 0.5 * (lc1 + lc2)
+                        lc_l = proto_contrast.forward_labeled(feat_x, mask_x)
+                        lc_u1 = proto_contrast.forward_unlabeled(feat_u_s1, probs_u_w_cm1, ignore_cm1, pixel_weight=rel_w_cm1)
+                        lc_u2 = proto_contrast.forward_unlabeled(feat_u_s2, probs_u_w_cm2, ignore_cm2, pixel_weight=rel_w_cm2)
+                        loss_c = 0.5 * lc_l + 0.25 * (lc_u1 + lc_u2)
                     else:
                         loss_c = torch.tensor(0.0, device=device)
 
