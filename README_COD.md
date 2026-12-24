@@ -6,20 +6,16 @@
 
 ## 一、 第 4 章核心创新模块与代码对应关系
 
-所有模块均实现于 [`util/cod_semi_modules.py`](util/cod_semi_modules.py) 与 [`model/semseg/dpt.py`](model/semseg/dpt.py)，并可在 YAML 或 CLI 中独立开关，直接对应毕业论文第 4 章消融实验表：
+所有模块均实现于 [`util/cod_semi_modules.py`](util/cod_semi_modules.py) 与 [`train_cod.py`](train_cod.py)，并可在 YAML 或 CLI 中独立开关，直接对应毕业论文第 4 章消融实验表（推理阶段零额外参数开销）：
 
-1. **有监督边界加权结构损失 (`CODStructureLoss`)**
-   - 仅用于有标签 GT 分支（避免在无标签 CutMix 拼接缝上放大伪标签噪声），结合局部边界加权 BCE 与前景加权 Soft IoU。
-2. **模块一：前背景解耦动态置信度阈值 (`DecoupledDynamicThreshold`，借鉴 FreeMatch)**
-   - 针对伪装目标前景置信度天然低于背景的问题，跨卡同步 EMA 追踪前景与背景置信度均值 $\tau_{fg}, \tau_{bg}$，对背景保持严格过滤（默认 `[0.92, 0.98]`）抑制假阳性，对前景采用自适应较低阈值（默认 `[0.65, 0.88]`）避免伪装目标被大面积滤除。
-3. **模块二：无损双旋转一致性伪标签净化 (`RotationConsistencyPurifier`，借鉴 CamoTeacher)**
-   - 在 EMA Teacher 端对无标签弱视图施加无损 90°/180°/270° 旋转（`torch.rot90`，无黑边、无插值模糊），输出：
-     - 双视角融合去噪伪标签；
-     - 像素级一致性权重 $W_{pix}$；
-     - 实例级可靠性权重 $W_{inst}$。
-4. **模块三：干净 GT 原型记忆库驱动的模糊边界对比正则 (`CleanPrototypeContrastiveLoss`，借鉴 U2PL / PixCon)**
-   - 仅使用**有标签 GT 中分类正确的像素**更新前景/背景 EMA 原型（零伪标签污染）；
-   - 在解码器高分辨率特征层（训练专用轻量投影头，**推理时零额外计算开销**）对无标签图像中的中低置信度模糊边界像素施加软原型对齐损失。
+1. **模块一：伪装结构与边缘感知的双分支监督 (`CODStructureLoss` + 无标签 Pre-CutMix 边缘加权与守卫 Soft Dice)**
+   - 有标签分支采用均衡边界加权 BCE + 前景加权 Soft IoU；
+   - 无标签分支在 CutMix 拼接前提取教师边界权重图（避免人工拼接缝干扰），配合按图守卫的前景 Soft Dice 损失，拉齐有/无标签梯度量级，防止极低标注比例下的过拟合。
+2. **模块二：分布内对称双视角伪标签净化与一致性门控 (`FlipEquivariantPurifier` + `AgreementThresholding`)**
+   - 在 EMA Teacher 端采用无损水平翻转构建分布内对称双视角集成（零插值模糊、保留正向语义先验），输出像素级一致性权重；
+   - 保持背景严格 `0.95` 过滤阈值以杜绝假阳性，仅当原始与翻转视图共同高一致预测前景（$\ge 0.90$ 且差异 $\le 0.10$）时召回隐蔽前景像素。
+3. **模块三：互补通道不确定性区域互一致性正则 (`ComplementaryMutualConsistency`)**
+   - 利用 UniMatch-V2 互补通道 Dropout 双流（掩膜 $M$ 与 $1-M$），在非 CutMix 重叠的不确定边缘像素上施加对称 JS 散度互一致性约束，既避免确认偏误又保持零推理额外开销。
 
 ---
 

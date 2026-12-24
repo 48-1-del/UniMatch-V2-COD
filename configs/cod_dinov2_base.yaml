@@ -28,35 +28,24 @@ lock_backbone: False
 conf_thresh: 0.95
 unsup_loss_weight: 1.0
 
-# Chapter 4 Semi-Supervised COD Modules (v2, individually toggleable for ablations)
+# Chapter 4 Semi-Supervised COD Modules (v3, individually toggleable for ablations)
 use_cod_loss: True
 boundary_weight: 2.0
 iou_weight: 0.3
+unsup_boundary_weight: 1.0
+unsup_dice_weight: 0.15
+unsup_dice_min_fg: 32
 
-# Module 1: DINOv2-Calibrated Decoupled Dynamic Threshold + Soft Boundary Consistency
-use_dynamic_thresh: True
-thresh_ema: 0.99
-fg_thresh_init: 0.90
-bg_thresh_bounds: [0.93, 0.96]
-fg_thresh_bounds: [0.86, 0.94]
-fg_thresh_scale: 0.97
-thresh_warmup_iters: 200
-soft_boundary_weight: 0.25
-soft_boundary_low: 0.60
+# Module 2: Flip-Equivariant Dual-View Teacher Purifier & Agreement Thresholding
+use_flip_purify: True
+flip_pixel_gamma: 1.0
+use_agree_thresh: True
+fg_agree_thresh: 0.90
+fg_agree_diff: 0.10
 
-# Module 2: In-Distribution Multi-View Consistency Purifier (Flip + 0.85x Multi-Scale)
-use_rot_consistency: True
-purifier_mode: flip_scale
-purifier_aux_scale: 0.85
-rot_pixel_gamma: 1.5
-rot_min_inst_weight: 0.5
+# Module 3: Complementary-View Mutual JS Consistency on Non-CutMix Uncertain Contours
+use_mutual_consist: True
+mutual_min_pixels: 16
+mutual_loss_weight: 0.10
+use_proto_contrast: False
 
-# Module 3: Intra-Image Local Prototype Contrastive Boundary Regularizer
-use_proto_contrast: True
-proj_dim: 64
-proto_temp: 0.2
-proto_core_thresh: 0.90
-proto_ambig_low: 0.50
-proto_ambig_high: 0.95
-proto_max_samples_per_img: 512
-proto_loss_weight: 0.02

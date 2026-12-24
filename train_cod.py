@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unified Semi-Supervised Camouflaged Object Detection (COD) Training Script.
+"""Unified Semi-Supervised Camouflaged Object Detection (COD) Training Script (v3).
 
 Built on UniMatch-V2 (TPAMI 2025, DINOv2 + DPT + Complementary Channel Dropout),
 supporting all Chapter 4 comparative baselines and ablation configurations in one
@@ -9,20 +9,16 @@ Methods (`--method`):
   - supervised      : Labeled-only lower bound (or 100% full-supervised upper bound)
   - fixmatch        : EMA-Teacher weak-to-strong consistency baseline
   - unimatch_v2     : Vanilla UniMatch-V2 baseline adapted to binary COD
-  - unimatch_v2_cod : Proposed Chapter 4 method with modular toggles:
-                      * Module 1: DecoupledDynamicThreshold (FreeMatch-style fg/bg EMA)
-                      * Module 2: RotationConsistencyPurifier (lossless rot90 dual-view)
-                      * Module 3: CleanPrototypeContrastiveLoss (GT-clean prototype bank)
-                      * Labeled CODStructureLoss (boundary-weighted BCE + weighted IoU)
+  - unimatch_v2_cod : Proposed Chapter 4 method with 3 independently ablatable modules:
+                      * Module 1 (`--no-cod-loss`): Dual-branch COD structure & boundary
+                        supervision (labeled wbce+wiou + pre-CutMix unlabeled wbce+dice)
+                      * Module 2 (`--no-flip-purify`, `--no-agree-thresh`): Lossless
+                        horizontal-flip dual-view purifier + agreement foreground rescue
+                      * Module 3 (`--no-mutual-consist`): Complementary-view symmetric JS
+                        mutual consistency on non-CutMix uncertain boundary pixels
 
-Multi-GPU launch (2~4 GPUs):
-    torchrun --nproc_per_node=4 --master_port=29501 train_cod.py \
-        --method unimatch_v2_cod \
-        --config configs/cod_dinov2_small.yaml \
-        --labeled-id-path splits/cod/10p/labeled.txt \
-        --unlabeled-id-path splits/cod/10p/unlabeled.txt \
-        --val-id-path splits/cod/val.txt \
-        --save-path exp/cod/unimatch_v2_cod/dinov2_small/10p
+Legacy CLI flags `--no-dynamic-thresh`, `--no-rot-consist`, and `--no-proto-contrast`
+remain supported as aliases for backward script compatibility.
 """
 
 import argparse
@@ -37,7 +33,6 @@ import torch
 from torch import nn
 import torch.backends.cudnn as cudnn
 import torch.distributed as dist
-import torch.nn.functional as F
 from torch.optim import AdamW
 from torch.utils.data import DataLoader, Subset
 from torch.utils.tensorboard import SummaryWriter
@@ -47,10 +42,12 @@ from dataset.cod import CODSemiDataset
 from model.semseg.dpt import DPT
 from util.cod_metrics import evaluate_cod
 from util.cod_semi_modules import (
+    AgreementThresholding,
     CODStructureLoss,
-    CleanPrototypeContrastiveLoss,
-    DecoupledDynamicThreshold,
-    RotationConsistencyPurifier,
+    ComplementaryMutualConsistency,
+    FlipEquivariantPurifier,
+    compute_guarded_masked_dice,
+    compute_pre_cutmix_boundary_weight,
 )
 from util.utils import AverageMeter, count_params, init_log
 
@@ -94,7 +91,7 @@ def init_runtime(device_arg: str):
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(description='UniMatch-V2 Semi-Supervised COD Training')
+    parser = argparse.ArgumentParser(description='UniMatch-V2 Semi-Supervised COD Training (v3)')
     parser.add_argument(
         '--method',
         type=str,
@@ -112,11 +109,20 @@ def build_parser():
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--device', type=str, default='cuda', choices=['cuda', 'cpu'])
     parser.add_argument('--max-steps', type=int, default=None, help='Optional cap on steps per epoch (for quick tests)')
-    # Ablation CLI overrides (override YAML booleans when specified)
-    parser.add_argument('--no-cod-loss', action='store_true', help='Ablation: disable CODStructureLoss (use plain CE)')
-    parser.add_argument('--no-dynamic-thresh', action='store_true', help='Ablation: disable Module 1 dynamic threshold')
-    parser.add_argument('--no-rot-consist', action='store_true', help='Ablation: disable Module 2 rotation purifier')
-    parser.add_argument('--no-proto-contrast', action='store_true', help='Ablation: disable Module 3 prototype contrast')
+    # Ablation CLI overrides (with legacy flag aliases)
+    parser.add_argument('--no-cod-loss', action='store_true', help='Disable Module 1 dual COD structure loss')
+    parser.add_argument(
+        '--no-agree-thresh', '--no-dynamic-thresh', dest='no_agree_thresh', action='store_true',
+        help='Disable Module 2b agreement foreground rescue',
+    )
+    parser.add_argument(
+        '--no-flip-purify', '--no-rot-consist', dest='no_flip_purify', action='store_true',
+        help='Disable Module 2a flip-equivariant teacher purifier',
+    )
+    parser.add_argument(
+        '--no-mutual-consist', '--no-proto-contrast', dest='no_mutual_consist', action='store_true',
+        help='Disable Module 3 complementary-view mutual JS consistency',
+    )
     return parser
 
 
@@ -130,20 +136,20 @@ def main():
     # Resolve module flags cleanly according to --method and CLI ablation overrides
     if args.method == 'unimatch_v2_cod':
         use_cod_loss = cfg.get('use_cod_loss', True) and (not args.no_cod_loss)
-        use_dynamic_thresh = cfg.get('use_dynamic_thresh', True) and (not args.no_dynamic_thresh)
-        use_rot_consist = cfg.get('use_rot_consistency', True) and (not args.no_rot_consist)
-        use_proto_contrast = cfg.get('use_proto_contrast', True) and (not args.no_proto_contrast)
+        use_flip_purify = cfg.get('use_flip_purify', cfg.get('use_rot_consistency', True)) and (not args.no_flip_purify)
+        use_agree_thresh = cfg.get('use_agree_thresh', cfg.get('use_dynamic_thresh', True)) and (not args.no_agree_thresh)
+        use_mutual_consist = cfg.get('use_mutual_consist', True) and (not args.no_mutual_consist)
     elif args.method == 'supervised':
         use_cod_loss = cfg.get('use_cod_loss', True) and (not args.no_cod_loss)
-        use_dynamic_thresh = False
-        use_rot_consist = False
-        use_proto_contrast = False
+        use_flip_purify = False
+        use_agree_thresh = False
+        use_mutual_consist = False
     else:
-        # Vanilla FixMatch / UniMatch-V2 baselines use standard CE & fixed confidence threshold
+        # Vanilla FixMatch / UniMatch-V2 baselines: standard CE & fixed confidence threshold
         use_cod_loss = False
-        use_dynamic_thresh = False
-        use_rot_consist = False
-        use_proto_contrast = False
+        use_flip_purify = False
+        use_agree_thresh = False
+        use_mutual_consist = False
 
     rank, world_size, local_rank, device, distributed = init_runtime(args.device)
     set_seed(args.seed + rank)
@@ -161,9 +167,9 @@ def main():
             'world_size': world_size,
             'resolved_modules': {
                 'use_cod_loss': use_cod_loss,
-                'use_dynamic_thresh': use_dynamic_thresh,
-                'use_rot_consist': use_rot_consist,
-                'use_proto_contrast': use_proto_contrast,
+                'use_flip_purify': use_flip_purify,
+                'use_agree_thresh': use_agree_thresh,
+                'use_mutual_consist': use_mutual_consist,
             },
         }
         logger.info('{}\n'.format(pprint.pformat(summary)))
@@ -173,8 +179,7 @@ def main():
         cudnn.benchmark = True
 
     size_key = cfg['backbone'].split('_')[-1]
-    proj_dim = cfg.get('proj_dim', 64) if use_proto_contrast else 0
-    model = DPT(**MODEL_CONFIGS[size_key], nclass=cfg['nclass'], proj_dim=proj_dim)
+    model = DPT(**MODEL_CONFIGS[size_key], nclass=cfg['nclass'], proj_dim=0)
 
     if not args.no_pretrained:
         pretrain_path = args.pretrained_path or cfg.get('pretrained_path') or f'./pretrained/{cfg["backbone"]}.pth'
@@ -219,7 +224,6 @@ def main():
             ddp_kwargs.update({'device_ids': [local_rank], 'output_device': local_rank})
         model = nn.parallel.DistributedDataParallel(model, **ddp_kwargs)
 
-    # EMA Teacher (for all semi-supervised methods)
     model_ema = None
     if args.method != 'supervised':
         model_ema = deepcopy(model)
@@ -227,7 +231,7 @@ def main():
         for p in model_ema.parameters():
             p.requires_grad = False
 
-    # Losses & Chapter 4 modules (v2)
+    # ---- Losses & Chapter 4 Modules (v3) ----
     ignore_idx = cfg.get('ignore_index', 255)
     if use_cod_loss:
         criterion_l = CODStructureLoss(
@@ -235,47 +239,39 @@ def main():
             boundary_weight=cfg.get('boundary_weight', 2.0),
             iou_weight=cfg.get('iou_weight', 0.3),
         ).to(device)
+        unsup_boundary_weight = float(cfg.get('unsup_boundary_weight', 1.0))
+        unsup_dice_weight = float(cfg.get('unsup_dice_weight', 0.15))
+        unsup_dice_min_fg = int(cfg.get('unsup_dice_min_fg', 32))
     else:
         criterion_l = nn.CrossEntropyLoss(ignore_index=ignore_idx).to(device)
+        unsup_boundary_weight = 0.0
+        unsup_dice_weight = 0.0
+        unsup_dice_min_fg = 32
     criterion_u = nn.CrossEntropyLoss(reduction='none').to(device)
 
-    dyn_thresh = None
-    if use_dynamic_thresh:
-        dyn_thresh = DecoupledDynamicThreshold(
-            momentum=cfg.get('thresh_ema', 0.99),
-            bg_init=cfg.get('conf_thresh', 0.95),
-            fg_init=cfg.get('fg_thresh_init', 0.90),
-            bg_bounds=tuple(cfg.get('bg_thresh_bounds', [0.93, 0.96])),
-            fg_bounds=tuple(cfg.get('fg_thresh_bounds', [0.86, 0.94])),
-            fg_scale=cfg.get('fg_thresh_scale', 0.97),
-            warmup_iters=cfg.get('thresh_warmup_iters', 200),
-        )
-    soft_u_weight = float(cfg.get('soft_boundary_weight', 0.25)) if use_dynamic_thresh else 0.0
-    soft_u_low = float(cfg.get('soft_boundary_low', 0.60))
-
-    rot_purifier = None
-    if use_rot_consist:
-        rot_purifier = RotationConsistencyPurifier(
-            pixel_gamma=cfg.get('rot_pixel_gamma', 1.5),
-            min_inst_weight=cfg.get('rot_min_inst_weight', 0.5),
-            mode=cfg.get('purifier_mode', 'flip_scale'),
-            aux_scale=cfg.get('purifier_aux_scale', 0.85),
+    flip_purifier = None
+    if use_flip_purify:
+        flip_purifier = FlipEquivariantPurifier(
+            pixel_gamma=float(cfg.get('flip_pixel_gamma', 1.0)),
         )
 
-    proto_contrast = None
-    if use_proto_contrast:
-        proto_contrast = CleanPrototypeContrastiveLoss(
-            feat_dim=proj_dim,
-            temperature=cfg.get('proto_temp', 0.2),
-            core_thresh=cfg.get('proto_core_thresh', 0.90),
-            ambig_low=cfg.get('proto_ambig_low', 0.50),
-            ambig_high=cfg.get('proto_ambig_high', 0.95),
-            max_samples_per_image=cfg.get('proto_max_samples_per_img', 512),
-        ).to(device)
-    proto_weight = float(cfg.get('proto_loss_weight', 0.02))
+    agree_thresh = None
+    if use_agree_thresh:
+        agree_thresh = AgreementThresholding(
+            bg_thresh=float(cfg.get('conf_thresh', 0.95)),
+            fg_agree_thresh=float(cfg.get('fg_agree_thresh', 0.90)),
+            fg_agree_diff=float(cfg.get('fg_agree_diff', 0.10)),
+        )
+
+    mutual_consist = None
+    if use_mutual_consist:
+        mutual_consist = ComplementaryMutualConsistency(
+            min_uncertain_pixels=int(cfg.get('mutual_min_pixels', 16)),
+        )
+    mutual_weight = float(cfg.get('mutual_loss_weight', 0.10))
     u_weight = float(cfg.get('unsup_loss_weight', 1.0))
 
-    # Datasets & Loaders
+    # ---- Datasets & Loaders ----
     crop_size = cfg['crop_size']
     eval_size = cfg.get('eval_size', crop_size)
     scale_min = cfg.get('scale_min', 0.75)
@@ -303,7 +299,6 @@ def main():
     valset_full = CODSemiDataset(
         cfg['data_root'], 'val', size=eval_size, id_path=args.val_id_path, eval_size=eval_size
     )
-    # Exact non-overlapping sharding across DDP ranks (avoids DistributedSampler duplicate padding)
     if distributed:
         val_indices = list(range(rank, len(valset_full), world_size))
         valset = Subset(valset_full, val_indices)
@@ -352,10 +347,6 @@ def main():
         if model_ema is not None and 'model_ema' in ckpt:
             model_ema.load_state_dict(ckpt['model_ema'])
         optimizer.load_state_dict(ckpt['optimizer'])
-        if dyn_thresh is not None and 'dyn_thresh' in ckpt:
-            dyn_thresh.load_state_dict(ckpt['dyn_thresh'])
-        if proto_contrast is not None and 'proto_contrast' in ckpt:
-            proto_contrast.load_state_dict(ckpt['proto_contrast'], strict=False)
         start_epoch = ckpt['epoch']
         previous_best = ckpt.get('previous_best', previous_best)
         previous_best_ema = ckpt.get('previous_best_ema', previous_best_ema)
@@ -375,7 +366,7 @@ def main():
         total_loss = AverageMeter()
         total_loss_x = AverageMeter()
         total_loss_u = AverageMeter()
-        total_loss_c = AverageMeter()
+        total_loss_m = AverageMeter()
         total_mask_ratio = AverageMeter()
 
         if trainsampler_l is not None:
@@ -402,7 +393,7 @@ def main():
                 pred_x = model(img_x)
                 loss_x = criterion_l(pred_x, mask_x)
                 loss_u = torch.tensor(0.0, device=device)
-                loss_c = torch.tensor(0.0, device=device)
+                loss_m = torch.tensor(0.0, device=device)
                 mask_ratio_val = 0.0
                 loss = loss_x
             else:
@@ -416,131 +407,118 @@ def main():
                 cutmix_box1 = cutmix_box1.to(device, non_blocking=True)
                 cutmix_box2 = cutmix_box2.to(device, non_blocking=True)
 
-                # ---- Teacher Pseudo-Labeling (with optional Module 2 rotation purification) ----
+                # ---- Teacher Pseudo-Labeling (with optional Module 2a flip purifier) ----
                 with torch.no_grad():
-                    if rot_purifier is not None:
-                        probs_u_w, pix_w, inst_w = rot_purifier(model_ema, img_u_w)
-                        rel_w = pix_w * inst_w  # [B, H, W]
+                    if flip_purifier is not None:
+                        probs_u_w, probs_orig, probs_flip, pix_w = flip_purifier(model_ema, img_u_w)
                     else:
                         pred_u_w = model_ema(img_u_w).detach()
                         probs_u_w = torch.softmax(pred_u_w, dim=1)
-                        rel_w = torch.ones_like(ignore_mask, dtype=torch.float32)
+                        probs_orig = probs_flip = None
+                        pix_w = torch.ones_like(ignore_mask, dtype=torch.float32)
 
                     conf_u_w, mask_u_w = probs_u_w.max(dim=1)
 
-                # ---- Module 1: Update & apply class-decoupled dynamic thresholds ----
-                if dyn_thresh is not None:
-                    dyn_thresh.update(conf_u_w, mask_u_w, ignore_mask)
+                    if agree_thresh is not None:
+                        valid_orig = agree_thresh.build_valid_mask(
+                            probs_u_w, ignore_mask, probs_orig=probs_orig, probs_flip=probs_flip
+                        )
+                    else:
+                        valid_orig = (conf_u_w >= cfg['conf_thresh']) & (ignore_mask != 255)
 
-                # ---- Apply CutMix to strong views and align pseudo-targets + weights ----
+                    # Module 1: Pre-CutMix teacher boundary weight map (no CutMix seam leakage)
+                    weit_u_orig = compute_pre_cutmix_boundary_weight(
+                        probs_u_w, boundary_weight=unsup_boundary_weight
+                    )
+
+                # ---- Apply CutMix to strong view 1 & align targets/weights ----
                 cm1_img = cutmix_box1.unsqueeze(1).expand_as(img_u_s1) == 1
                 img_u_s1[cm1_img] = img_u_s1.flip(0)[cm1_img]
 
-                mask_u_w_cm1 = mask_u_w.clone()
-                conf_u_w_cm1 = conf_u_w.clone()
-                ignore_cm1 = ignore_mask.clone()
-                rel_w_cm1 = rel_w.clone()
-                probs_u_w_cm1 = probs_u_w.clone()
-
                 cm1_2d = cutmix_box1 == 1
+                mask_u_w_cm1 = mask_u_w.clone()
+                ignore_cm1 = ignore_mask.clone()
+                valid_cm1 = valid_orig.clone()
+                pix_w_cm1 = pix_w.clone()
+                weit_u_cm1 = weit_u_orig.clone()
+
                 mask_u_w_cm1[cm1_2d] = mask_u_w.flip(0)[cm1_2d]
-                conf_u_w_cm1[cm1_2d] = conf_u_w.flip(0)[cm1_2d]
                 ignore_cm1[cm1_2d] = ignore_mask.flip(0)[cm1_2d]
-                rel_w_cm1[cm1_2d] = rel_w.flip(0)[cm1_2d]
-                cm1_ch = cm1_2d.unsqueeze(1).expand_as(probs_u_w_cm1)
-                probs_u_w_cm1[cm1_ch] = probs_u_w.flip(0)[cm1_ch]
+                valid_cm1[cm1_2d] = valid_orig.flip(0)[cm1_2d]
+                pix_w_cm1[cm1_2d] = pix_w.flip(0)[cm1_2d]
+                weit_u_cm1[cm1_2d] = weit_u_orig.flip(0)[cm1_2d]
 
                 if args.method == 'fixmatch':
                     pred_x = model(img_x)
                     pred_u_s1 = model(img_u_s1)
                     loss_x = criterion_l(pred_x, mask_x)
 
-                    valid_cm1 = (conf_u_w_cm1 >= cfg['conf_thresh']) & (ignore_cm1 != 255)
                     loss_u = (criterion_u(pred_u_s1, mask_u_w_cm1) * valid_cm1.float()).sum() / (
                         (ignore_cm1 != 255).float().sum().clamp(min=1.0)
                     )
-                    loss_c = torch.tensor(0.0, device=device)
-                    valid_orig = (conf_u_w >= cfg['conf_thresh']) & (ignore_mask != 255)
-                    mask_ratio_val = (valid_orig.float().sum() / (ignore_mask != 255).float().sum().clamp(min=1.0)).item()
+                    loss_m = torch.tensor(0.0, device=device)
                 else:
                     # UniMatch-V2 & UniMatch-V2-COD: dual strong views + complementary channel dropout
                     cm2_img = cutmix_box2.unsqueeze(1).expand_as(img_u_s2) == 1
                     img_u_s2[cm2_img] = img_u_s2.flip(0)[cm2_img]
 
-                    mask_u_w_cm2 = mask_u_w.clone()
-                    conf_u_w_cm2 = conf_u_w.clone()
-                    ignore_cm2 = ignore_mask.clone()
-                    rel_w_cm2 = rel_w.clone()
-                    probs_u_w_cm2 = probs_u_w.clone()
-
                     cm2_2d = cutmix_box2 == 1
-                    mask_u_w_cm2[cm2_2d] = mask_u_w.flip(0)[cm2_2d]
-                    conf_u_w_cm2[cm2_2d] = conf_u_w.flip(0)[cm2_2d]
-                    ignore_cm2[cm2_2d] = ignore_mask.flip(0)[cm2_2d]
-                    rel_w_cm2[cm2_2d] = rel_w.flip(0)[cm2_2d]
-                    cm2_ch = cm2_2d.unsqueeze(1).expand_as(probs_u_w_cm2)
-                    probs_u_w_cm2[cm2_ch] = probs_u_w.flip(0)[cm2_ch]
+                    mask_u_w_cm2 = mask_u_w.clone()
+                    ignore_cm2 = ignore_mask.clone()
+                    valid_cm2 = valid_orig.clone()
+                    pix_w_cm2 = pix_w.clone()
+                    weit_u_cm2 = weit_u_orig.clone()
 
-                    if use_proto_contrast:
-                        pred_x, feat_x = model(img_x, return_feat=True)
-                        preds_u, feats_u = model(torch.cat((img_u_s1, img_u_s2), dim=0), comp_drop=True, return_feat=True)
-                        pred_u_s1, pred_u_s2 = preds_u.chunk(2, dim=0)
-                        feat_u_s1, feat_u_s2 = feats_u.chunk(2, dim=0)
-                    else:
-                        pred_x = model(img_x)
-                        pred_u_s1, pred_u_s2 = model(torch.cat((img_u_s1, img_u_s2), dim=0), comp_drop=True).chunk(2, dim=0)
-                        feat_x = feat_u_s1 = feat_u_s2 = None
+                    mask_u_w_cm2[cm2_2d] = mask_u_w.flip(0)[cm2_2d]
+                    ignore_cm2[cm2_2d] = ignore_mask.flip(0)[cm2_2d]
+                    valid_cm2[cm2_2d] = valid_orig.flip(0)[cm2_2d]
+                    pix_w_cm2[cm2_2d] = pix_w.flip(0)[cm2_2d]
+                    weit_u_cm2[cm2_2d] = weit_u_orig.flip(0)[cm2_2d]
+
+                    pred_x = model(img_x)
+                    pred_u_s1, pred_u_s2 = model(
+                        torch.cat((img_u_s1, img_u_s2), dim=0), comp_drop=True
+                    ).chunk(2, dim=0)
 
                     loss_x = criterion_l(pred_x, mask_x)
 
-                    if dyn_thresh is not None:
-                        valid_cm1 = dyn_thresh.build_valid_mask(conf_u_w_cm1, mask_u_w_cm1, ignore_cm1)
-                        valid_cm2 = dyn_thresh.build_valid_mask(conf_u_w_cm2, mask_u_w_cm2, ignore_cm2)
-                        valid_orig = dyn_thresh.build_valid_mask(conf_u_w, mask_u_w, ignore_mask)
-                    else:
-                        valid_cm1 = (conf_u_w_cm1 >= cfg['conf_thresh']) & (ignore_cm1 != 255)
-                        valid_cm2 = (conf_u_w_cm2 >= cfg['conf_thresh']) & (ignore_cm2 != 255)
-                        valid_orig = (conf_u_w >= cfg['conf_thresh']) & (ignore_mask != 255)
-
-                    # Relative pixel/instance weighting (mean-normalized over valid pixels so
-                    # unsupervised gradient magnitude is never starved relative to loss_x!)
-                    def _unsup_loss(pred_u, target_hard, probs_soft, rel_w_cm, valid_cm, ignore_cm):
+                    def _compute_branch_u(pred_u, target_cm, valid_cm, ignore_cm, pix_w_cm, weit_cm):
                         denom = (ignore_cm != 255).float().sum().clamp(min=1.0)
-                        if valid_cm.any():
-                            mean_rel = rel_w_cm[valid_cm].mean().clamp(min=0.5)
-                            w_hard = (rel_w_cm / mean_rel) * valid_cm.float()
+                        if valid_cm.any() and flip_purifier is not None:
+                            mean_pw = pix_w_cm[valid_cm].mean().clamp(min=0.5)
+                            rel_pw = pix_w_cm / mean_pw
                         else:
-                            w_hard = valid_cm.float()
-                        loss_hard = (criterion_u(pred_u, target_hard) * w_hard).sum() / denom
+                            rel_pw = torch.ones_like(pix_w_cm)
+                        w_tot = weit_cm * rel_pw * valid_cm.float()
+                        loss_ce = (criterion_u(pred_u, target_cm) * w_tot).sum() / denom
 
-                        if dyn_thresh is not None and soft_u_weight > 0.0:
-                            soft_mask = dyn_thresh.build_soft_mask(
-                                probs_soft.max(dim=1)[0], target_hard, ignore_cm, soft_low=soft_u_low
+                        if unsup_dice_weight > 0.0:
+                            loss_dice = compute_guarded_masked_dice(
+                                pred_u, target_cm, valid_cm, min_fg_pixels=unsup_dice_min_fg
                             )
-                            if soft_mask.any():
-                                log_p = F.log_softmax(pred_u, dim=1)
-                                soft_ce = -(probs_soft.detach() * log_p).sum(dim=1)
-                                w_soft = rel_w_cm * soft_mask.float()
-                                loss_soft = (soft_ce * w_soft).sum() / denom
-                                return loss_hard + soft_u_weight * loss_soft
-                        return loss_hard
+                            return loss_ce + unsup_dice_weight * loss_dice
+                        return loss_ce
 
-                    loss_u_s1 = _unsup_loss(pred_u_s1, mask_u_w_cm1, probs_u_w_cm1, rel_w_cm1, valid_cm1, ignore_cm1)
-                    loss_u_s2 = _unsup_loss(pred_u_s2, mask_u_w_cm2, probs_u_w_cm2, rel_w_cm2, valid_cm2, ignore_cm2)
+                    loss_u_s1 = _compute_branch_u(
+                        pred_u_s1, mask_u_w_cm1, valid_cm1, ignore_cm1, pix_w_cm1, weit_u_cm1
+                    )
+                    loss_u_s2 = _compute_branch_u(
+                        pred_u_s2, mask_u_w_cm2, valid_cm2, ignore_cm2, pix_w_cm2, weit_u_cm2
+                    )
                     loss_u = 0.5 * (loss_u_s1 + loss_u_s2)
 
-                    # ---- Module 3: Intra-image local prototype contrastive regularization ----
-                    if proto_contrast is not None:
-                        lc_l = proto_contrast.forward_labeled(feat_x, mask_x)
-                        lc_u1 = proto_contrast.forward_unlabeled(feat_u_s1, probs_u_w_cm1, ignore_cm1, pixel_weight=rel_w_cm1)
-                        lc_u2 = proto_contrast.forward_unlabeled(feat_u_s2, probs_u_w_cm2, ignore_cm2, pixel_weight=rel_w_cm2)
-                        loss_c = 0.5 * lc_l + 0.25 * (lc_u1 + lc_u2)
+                    # Module 3: Complementary-view mutual JS consistency on non-CutMix uncertain contours
+                    if mutual_consist is not None:
+                        loss_m = mutual_consist(
+                            pred_u_s1, pred_u_s2, cutmix_box1, cutmix_box2, valid_orig, ignore_mask
+                        )
                     else:
-                        loss_c = torch.tensor(0.0, device=device)
+                        loss_m = torch.tensor(0.0, device=device)
 
-                    mask_ratio_val = (valid_orig.float().sum() / (ignore_mask != 255).float().sum().clamp(min=1.0)).item()
-
-                loss = (loss_x + u_weight * loss_u) / (1.0 + u_weight) + proto_weight * loss_c
+                mask_ratio_val = (
+                    valid_orig.float().sum() / (ignore_mask != 255).float().sum().clamp(min=1.0)
+                ).item()
+                loss = (loss_x + u_weight * loss_u) / (1.0 + u_weight) + mutual_weight * loss_m
 
             optimizer.zero_grad()
             loss.backward()
@@ -549,7 +527,7 @@ def main():
             total_loss.update(loss.item())
             total_loss_x.update(loss_x.item())
             total_loss_u.update(loss_u.item())
-            total_loss_c.update(loss_c.item())
+            total_loss_m.update(loss_m.item())
             total_mask_ratio.update(mask_ratio_val)
 
             iters = epoch * steps_per_epoch + i
@@ -570,23 +548,15 @@ def main():
                 writer.add_scalar('train/loss_all', loss.item(), iters)
                 writer.add_scalar('train/loss_x', loss_x.item(), iters)
                 writer.add_scalar('train/loss_u', loss_u.item(), iters)
-                writer.add_scalar('train/loss_c', loss_c.item(), iters)
+                writer.add_scalar('train/loss_m', loss_m.item(), iters)
                 writer.add_scalar('train/mask_ratio', mask_ratio_val, iters)
-                if dyn_thresh is not None:
-                    bg_th, fg_th = dyn_thresh.get_thresholds()
-                    writer.add_scalar('train/tau_bg', bg_th, iters)
-                    writer.add_scalar('train/tau_fg', fg_th, iters)
 
             log_interval = max(1, steps_per_epoch // 8)
             if (i % log_interval == 0) and (rank == 0):
-                th_info = ''
-                if dyn_thresh is not None:
-                    bg_th, fg_th = dyn_thresh.get_thresholds()
-                    th_info = f', tau_bg/fg: {bg_th:.3f}/{fg_th:.3f}'
                 logger.info(
                     f'Iter {i:4d}/{steps_per_epoch} | LR: {lr:.7f} | '
                     f'Loss: {total_loss.avg:.4f} (x:{total_loss_x.avg:.4f}, u:{total_loss_u.avg:.4f}, '
-                    f'c:{total_loss_c.avg:.4f}) | MaskRatio: {total_mask_ratio.avg:.3f}{th_info}'
+                    f'm:{total_loss_m.avg:.4f}) | MaskRatio: {total_mask_ratio.avg:.3f}'
                 )
 
         # ---- Standard 4-Metric COD Validation ----
@@ -640,10 +610,6 @@ def main():
             if model_ema is not None:
                 ckpt['model_ema'] = model_ema.state_dict()
                 ckpt['val_ema'] = res_ema
-            if dyn_thresh is not None:
-                ckpt['dyn_thresh'] = dyn_thresh.state_dict()
-            if proto_contrast is not None:
-                ckpt['proto_contrast'] = proto_contrast.state_dict()
 
             torch.save(ckpt, latest_ckpt)
             if is_best:
