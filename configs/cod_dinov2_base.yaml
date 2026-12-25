@@ -28,24 +28,29 @@ lock_backbone: False
 conf_thresh: 0.95
 unsup_loss_weight: 1.0
 
-# Chapter 4 Semi-Supervised COD Modules (v3, individually toggleable for ablations)
+# Chapter 4 Semi-Supervised COD Modules (Arrangement A: Decoder Architecture + CODStructureLoss)
+# Network Module 1 (4.2.1): Anisotropic Strip & Dilated Context Module (ASDC)
+use_asdc: True
+
+# Network Module 2 (4.2.2): Freq-LKA Fusion Decoder + DySample Upsampling Head
+use_freq_lka: True
+use_dysample: True
+
+# Loss (4.2.3): Proven CODStructureLoss on labeled masks (clean vanilla 0.95 unlabeled branch)
 use_cod_loss: True
 boundary_weight: 2.0
 iou_weight: 0.3
-unsup_boundary_weight: 1.0
-unsup_dice_weight: 0.15
+unsup_boundary_weight: 0.0
+unsup_dice_weight: 0.0
 unsup_dice_min_fg: 32
 
-# Module 2: Flip-Equivariant Dual-View Teacher Purifier & Agreement Thresholding
-use_flip_purify: True
+# Optional semi-supervised extras (off by default in round 1; enable explicitly if desired)
+use_flip_purify: False
 flip_pixel_gamma: 1.0
-use_agree_thresh: True
+use_agree_thresh: False
 fg_agree_thresh: 0.90
 fg_agree_diff: 0.10
-
-# Module 3: Complementary-View Mutual JS Consistency on Non-CutMix Uncertain Contours
-use_mutual_consist: True
+use_mutual_consist: False
 mutual_min_pixels: 16
 mutual_loss_weight: 0.10
 use_proto_contrast: False
-

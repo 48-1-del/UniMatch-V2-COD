@@ -1,24 +1,22 @@
 #!/usr/bin/env python3
-"""Unified Semi-Supervised Camouflaged Object Detection (COD) Training Script (v3).
+"""Unified Semi-Supervised Camouflaged Object Detection (COD) Training Script (Arrangement A).
 
 Built on UniMatch-V2 (TPAMI 2025, DINOv2 + DPT + Complementary Channel Dropout),
-supporting all Chapter 4 comparative baselines and ablation configurations in one
-reproducible multi-GPU DDP (and single-GPU / CPU-test) codebase:
+with genuine non-COD architectural upgrades inside DPTHead + proven CODStructureLoss:
 
 Methods (`--method`):
   - supervised      : Labeled-only lower bound (or 100% full-supervised upper bound)
   - fixmatch        : EMA-Teacher weak-to-strong consistency baseline
   - unimatch_v2     : Vanilla UniMatch-V2 baseline adapted to binary COD
-  - unimatch_v2_cod : Proposed Chapter 4 method with 3 independently ablatable modules:
-                      * Module 1 (`--no-cod-loss`): Dual-branch COD structure & boundary
-                        supervision (labeled wbce+wiou + pre-CutMix unlabeled wbce+dice)
-                      * Module 2 (`--no-flip-purify`, `--no-agree-thresh`): Lossless
-                        horizontal-flip dual-view purifier + agreement foreground rescue
-                      * Module 3 (`--no-mutual-consist`): Complementary-view symmetric JS
-                        mutual consistency on non-CutMix uncertain boundary pixels
-
-Legacy CLI flags `--no-dynamic-thresh`, `--no-rot-consist`, and `--no-proto-contrast`
-remain supported as aliases for backward script compatibility.
+  - unimatch_v2_cod : Proposed Chapter 4 method (Arrangement A):
+                      * Net Module 1 (`--no-asdc`): ASDC (Anisotropic Strip & Dilated
+                        Context, Strip Pooling CVPR 2020 + ASPP) on deep projections
+                      * Net Module 2 (`--no-freq-lka`, `--no-dysample`): Freq-LKA
+                        Decoder (VAN/LKA CVMJ 2023 + FreqFusion CVPR 2024 ALPF/AHPF
+                        fusion blocks) + DySample (ICCV 2023) dynamic upsampling head
+                      * Loss (`--no-cod-loss`): CODStructureLoss (wbce + 0.3 * wiou)
+                      * Optional semi-supervised mutual JS (`--with-mutual-consist`,
+                        disabled by default in round 1 for clean architectural ablation)
 """
 
 import argparse
@@ -91,7 +89,7 @@ def init_runtime(device_arg: str):
 
 
 def build_parser():
-    parser = argparse.ArgumentParser(description='UniMatch-V2 Semi-Supervised COD Training (v3)')
+    parser = argparse.ArgumentParser(description='UniMatch-V2 Semi-Supervised COD Training')
     parser.add_argument(
         '--method',
         type=str,
@@ -109,19 +107,30 @@ def build_parser():
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--device', type=str, default='cuda', choices=['cuda', 'cpu'])
     parser.add_argument('--max-steps', type=int, default=None, help='Optional cap on steps per epoch (for quick tests)')
-    # Ablation CLI overrides (with legacy flag aliases)
-    parser.add_argument('--no-cod-loss', action='store_true', help='Disable Module 1 dual COD structure loss')
+    # Architectural ablation CLI overrides (Arrangement A)
+    parser.add_argument('--no-asdc', action='store_true', help='Disable Net Module 1 (ASDC bottleneck module)')
+    parser.add_argument(
+        '--no-freq-lka', '--no-freq-fusion', dest='no_freq_lka', action='store_true',
+        help='Disable Net Module 2a (Freq-LKA fusion blocks replacing FeatureFusionBlock)',
+    )
+    parser.add_argument('--no-dysample', action='store_true', help='Disable Net Module 2b (DySample upsampling head)')
+    # Loss & optional semi-supervised CLI overrides
+    parser.add_argument('--no-cod-loss', action='store_true', help='Disable CODStructureLoss (revert to CE)')
+    parser.add_argument(
+        '--with-mutual-consist', action='store_true',
+        help='Enable optional complementary-view mutual JS consistency on uncertain contours',
+    )
     parser.add_argument(
         '--no-agree-thresh', '--no-dynamic-thresh', dest='no_agree_thresh', action='store_true',
-        help='Disable Module 2b agreement foreground rescue',
+        help='Disable agreement foreground rescue',
     )
     parser.add_argument(
         '--no-flip-purify', '--no-rot-consist', dest='no_flip_purify', action='store_true',
-        help='Disable Module 2a flip-equivariant teacher purifier',
+        help='Disable flip-equivariant teacher purifier',
     )
     parser.add_argument(
         '--no-mutual-consist', '--no-proto-contrast', dest='no_mutual_consist', action='store_true',
-        help='Disable Module 3 complementary-view mutual JS consistency',
+        help='Disable complementary-view mutual JS consistency',
     )
     return parser
 
@@ -133,19 +142,30 @@ def main():
     if args.data_root is not None:
         cfg['data_root'] = args.data_root
 
-    # Resolve module flags cleanly according to --method and CLI ablation overrides
+    # Resolve architectural and training module flags cleanly according to --method and CLI overrides
     if args.method == 'unimatch_v2_cod':
-        use_cod_loss = cfg.get('use_cod_loss', True) and (not args.no_cod_loss)
-        use_flip_purify = cfg.get('use_flip_purify', cfg.get('use_rot_consistency', True)) and (not args.no_flip_purify)
-        use_agree_thresh = cfg.get('use_agree_thresh', cfg.get('use_dynamic_thresh', True)) and (not args.no_agree_thresh)
-        use_mutual_consist = cfg.get('use_mutual_consist', True) and (not args.no_mutual_consist)
+        use_asdc = bool(cfg.get('use_asdc', True)) and (not args.no_asdc)
+        use_freq_lka = bool(cfg.get('use_freq_lka', True)) and (not args.no_freq_lka)
+        use_dysample = bool(cfg.get('use_dysample', True)) and (not args.no_dysample)
+        use_cod_loss = bool(cfg.get('use_cod_loss', True)) and (not args.no_cod_loss)
+        use_flip_purify = bool(cfg.get('use_flip_purify', False)) and (not args.no_flip_purify)
+        use_agree_thresh = bool(cfg.get('use_agree_thresh', False)) and (not args.no_agree_thresh)
+        use_mutual_consist = (
+            bool(cfg.get('use_mutual_consist', False)) or args.with_mutual_consist
+        ) and (not args.no_mutual_consist)
     elif args.method == 'supervised':
-        use_cod_loss = cfg.get('use_cod_loss', True) and (not args.no_cod_loss)
+        use_asdc = False
+        use_freq_lka = False
+        use_dysample = False
+        use_cod_loss = bool(cfg.get('use_cod_loss', True)) and (not args.no_cod_loss)
         use_flip_purify = False
         use_agree_thresh = False
         use_mutual_consist = False
     else:
-        # Vanilla FixMatch / UniMatch-V2 baselines: standard CE & fixed confidence threshold
+        # Vanilla FixMatch / UniMatch-V2 baselines: standard DPT decoder, CE & fixed threshold
+        use_asdc = False
+        use_freq_lka = False
+        use_dysample = False
         use_cod_loss = False
         use_flip_purify = False
         use_agree_thresh = False
@@ -166,6 +186,9 @@ def main():
             **vars(args),
             'world_size': world_size,
             'resolved_modules': {
+                'use_asdc': use_asdc,
+                'use_freq_lka': use_freq_lka,
+                'use_dysample': use_dysample,
                 'use_cod_loss': use_cod_loss,
                 'use_flip_purify': use_flip_purify,
                 'use_agree_thresh': use_agree_thresh,
@@ -179,7 +202,13 @@ def main():
         cudnn.benchmark = True
 
     size_key = cfg['backbone'].split('_')[-1]
-    model = DPT(**MODEL_CONFIGS[size_key], nclass=cfg['nclass'], proj_dim=0)
+    model = DPT(
+        **MODEL_CONFIGS[size_key],
+        nclass=cfg['nclass'],
+        use_asdc=use_asdc,
+        use_freq_lka=use_freq_lka,
+        use_dysample=use_dysample,
+    )
 
     if not args.no_pretrained:
         pretrain_path = args.pretrained_path or cfg.get('pretrained_path') or f'./pretrained/{cfg["backbone"]}.pth'
@@ -340,10 +369,27 @@ def main():
     best_epoch, best_epoch_ema = 0, 0
     start_epoch = -1
 
+    arch_cfg = {
+        'use_asdc': use_asdc,
+        'use_freq_lka': use_freq_lka,
+        'use_dysample': use_dysample,
+    }
     latest_ckpt = os.path.join(args.save_path, 'latest.pth')
     if os.path.isfile(latest_ckpt):
         ckpt = torch.load(latest_ckpt, map_location='cpu')
-        model.load_state_dict(ckpt['model'])
+        ckpt_arch = ckpt.get('arch_cfg')
+        if ckpt_arch is not None and ckpt_arch != arch_cfg:
+            raise RuntimeError(
+                f'Incompatible architecture in {latest_ckpt}: saved={ckpt_arch}, current={arch_cfg}. '
+                f'Please move or delete {args.save_path} before launching a new architecture run.'
+            )
+        try:
+            model.load_state_dict(ckpt['model'])
+        except RuntimeError as exc:
+            raise RuntimeError(
+                f'Failed to resume from {latest_ckpt} (likely an older model version). '
+                f'Please move or delete {args.save_path} first. Original error: {exc}'
+            ) from exc
         if model_ema is not None and 'model_ema' in ckpt:
             model_ema.load_state_dict(ckpt['model_ema'])
         optimizer.load_state_dict(ckpt['optimizer'])
@@ -606,6 +652,7 @@ def main():
                 'best_epoch': best_epoch,
                 'best_epoch_ema': best_epoch_ema,
                 'val_student': res_stu,
+                'arch_cfg': arch_cfg,
             }
             if model_ema is not None:
                 ckpt['model_ema'] = model_ema.state_dict()

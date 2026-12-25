@@ -9,7 +9,7 @@
 #   bash scripts/train_cod.sh 2 29502 unimatch_v2     10p cod_dinov2_small
 #   bash scripts/train_cod.sh 4 29503 fixmatch        10p cod_dinov2_small
 #   bash scripts/train_cod.sh 4 29504 supervised      10p cod_dinov2_small
-#   bash scripts/train_cod.sh 4 29505 unimatch_v2_cod 20p cod_dinov2_base --no-proto-contrast
+#   bash scripts/train_cod.sh 4 29505 unimatch_v2_cod 20p cod_dinov2_base --no-asdc
 
 set -euo pipefail
 

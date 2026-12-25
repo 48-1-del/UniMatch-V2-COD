@@ -85,6 +85,10 @@ def main():
     parser.add_argument('--use-ema', action='store_true', help='Load model_ema weights from checkpoint if available')
     parser.add_argument('--eval-size', type=int, default=None, help='Override evaluation size (multiple of 14)')
     parser.add_argument('--save-preds', type=str, default=None, help='Directory to save predicted probability PNGs')
+    parser.add_argument('--vanilla', action='store_true', help='Force vanilla DPT decoder (no ASDC/FreqLKA/DySample)')
+    parser.add_argument('--no-asdc', action='store_true', help='Force disable ASDC module when building DPT')
+    parser.add_argument('--no-freq-lka', action='store_true', help='Force disable Freq-LKA fusion blocks')
+    parser.add_argument('--no-dysample', action='store_true', help='Force disable DySample upsampling head')
     parser.add_argument('--device', type=str, default='cuda' if torch.cuda.is_available() else 'cpu')
     args = parser.parse_args()
 
@@ -92,10 +96,6 @@ def main():
     data_root = args.data_root or cfg['data_root']
     eval_size = args.eval_size or cfg.get('eval_size', cfg['crop_size'])
     device = torch.device(args.device)
-
-    size_key = cfg['backbone'].split('_')[-1]
-    proj_dim = cfg.get('proj_dim', 64) if cfg.get('use_proto_contrast', False) else 0
-    model = DPT(**MODEL_CONFIGS[size_key], nclass=cfg['nclass'], proj_dim=proj_dim)
 
     ckpt = torch.load(args.checkpoint, map_location='cpu')
     if args.use_ema and 'model_ema' in ckpt:
@@ -106,7 +106,52 @@ def main():
         print('[INFO] Loaded model weights.')
     else:
         state = ckpt
-    model.load_state_dict(strip_module_prefix(state), strict=False)
+    clean_state = strip_module_prefix(state)
+
+    if args.vanilla:
+        use_asdc = False
+        use_freq_lka = False
+        use_dysample = False
+        proj_dim = 0
+    else:
+        arch_cfg = ckpt.get('arch_cfg', {}) if isinstance(ckpt, dict) else {}
+        if arch_cfg:
+            use_asdc = bool(arch_cfg.get('use_asdc', False))
+            use_freq_lka = bool(arch_cfg.get('use_freq_lka', False))
+            use_dysample = bool(arch_cfg.get('use_dysample', False))
+        else:
+            use_asdc = any('asdc3.' in k or 'asdc4.' in k for k in clean_state)
+            use_freq_lka = any('alpf_gen.' in k or 'lka_proj.' in k for k in clean_state)
+            use_dysample = any('upsample_head.' in k for k in clean_state)
+        if args.no_asdc:
+            use_asdc = False
+        if args.no_freq_lka:
+            use_freq_lka = False
+        if args.no_dysample:
+            use_dysample = False
+        proj_dim = cfg.get('proj_dim', 64) if any('proj_head.' in k for k in clean_state) else 0
+
+    print(
+        f'[INFO] Decoder arch: ASDC={use_asdc} | Freq-LKA={use_freq_lka} | '
+        f'DySample={use_dysample} | proj_dim={proj_dim}'
+    )
+
+    size_key = cfg['backbone'].split('_')[-1]
+    model = DPT(
+        **MODEL_CONFIGS[size_key],
+        nclass=cfg['nclass'],
+        proj_dim=proj_dim,
+        use_asdc=use_asdc,
+        use_freq_lka=use_freq_lka,
+        use_dysample=use_dysample,
+    )
+    missing, unexpected = model.load_state_dict(clean_state, strict=False)
+    if missing or unexpected:
+        raise RuntimeError(
+            f'Checkpoint state_dict mismatch for {args.checkpoint}!\n'
+            f'Missing keys: {missing[:8]} (total {len(missing)})\n'
+            f'Unexpected keys: {unexpected[:8]} (total {len(unexpected)})'
+        )
     model.to(device).eval()
 
     all_results = {}

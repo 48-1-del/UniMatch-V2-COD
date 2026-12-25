@@ -4,18 +4,18 @@
 
 ---
 
-## 一、 第 4 章核心创新模块与代码对应关系
+## 一、 第 4 章核心创新模块与代码对应关系（编排 A：解码器结构改造）
 
-所有模块均实现于 [`util/cod_semi_modules.py`](util/cod_semi_modules.py) 与 [`train_cod.py`](train_cod.py)，并可在 YAML 或 CLI 中独立开关，直接对应毕业论文第 4 章消融实验表（推理阶段零额外参数开销）：
+所有结构模块均实现于 [`model/util/cod_blocks.py`](model/util/cod_blocks.py) 并集成进 [`model/semseg/dpt.py`](model/semseg/dpt.py) 的 `DPTHead`，损失与可选一致性函数位于 [`util/cod_semi_modules.py`](util/cod_semi_modules.py)，支持独立命令行开关直接对应毕业论文第 4 章消融表：
 
-1. **模块一：伪装结构与边缘感知的双分支监督 (`CODStructureLoss` + 无标签 Pre-CutMix 边缘加权与守卫 Soft Dice)**
-   - 有标签分支采用均衡边界加权 BCE + 前景加权 Soft IoU；
-   - 无标签分支在 CutMix 拼接前提取教师边界权重图（避免人工拼接缝干扰），配合按图守卫的前景 Soft Dice 损失，拉齐有/无标签梯度量级，防止极低标注比例下的过拟合。
-2. **模块二：分布内对称双视角伪标签净化与一致性门控 (`FlipEquivariantPurifier` + `AgreementThresholding`)**
-   - 在 EMA Teacher 端采用无损水平翻转构建分布内对称双视角集成（零插值模糊、保留正向语义先验），输出像素级一致性权重；
-   - 保持背景严格 `0.95` 过滤阈值以杜绝假阳性，仅当原始与翻转视图共同高一致预测前景（$\ge 0.90$ 且差异 $\le 0.10$）时召回隐蔽前景像素。
-3. **模块三：互补通道不确定性区域互一致性正则 (`ComplementaryMutualConsistency`)**
-   - 利用 UniMatch-V2 互补通道 Dropout 双流（掩膜 $M$ 与 $1-M$），在非 CutMix 重叠的不确定边缘像素上施加对称 JS 散度互一致性约束，既避免确认偏误又保持零推理额外开销。
+1. **4.2.1 模块一：各向异性条带-多尺度空洞上下文增强模块 (`ASDCModule`, `--no-asdc`)**
+   - 借鉴通用场景解析 **Strip Pooling (CVPR 2020)** 与 **ASPP**，加在编码器投影后的深层语义特征 `layer_3_rn` / `layer_4_rn` 上；
+   - 并行局部 1×1、空洞深度可分离卷积（$d=2,4$）与水平/垂直 1D 条带池化分支，采用零初始化残差投影，打破 ViT 方形窗口局限，强化细长/遮挡伪装目标轮廓提取。
+2. **4.2.2 模块二：频域自适应-大核解码器与动态点采样头 (`FreqLKAFusionBlock` + `DySample2D`, `--no-freq-lka` / `--no-dysample`)**
+   - 彻底替换 `DPTHead` 原版 `FeatureFusionBlock`：将内部 `ResidualConvUnit` 升级为 **VAN-LKA (CVMJ 2023)** 大核分解注意力（`DW5×5 → DW5×5(d=3) → PW1×1`），并用 **FreqFusion (CVPR 2024)** 思想的空间自适应低通平滑（ALPF）+ 自适应高通边界提取（AHPF）+ 语义背景门控取代原版盲目相加 `output + res`；
+   - 末端引入 **DySample (ICCV 2023)** 动态点采样上采样替换固定双线性插值输出头，保持纤细伪装轮廓精度。
+3. **4.2.3 损失函数设计：`CODStructureLoss` (`--no-cod-loss`)**
+   - 采用边缘加权交叉熵与前景加权 Soft IoU（`wbce + 0.3 * wiou`），保留原版纯净 `0.95` 无标签置信度过滤与互补通道 Dropout 一致性。
 
 ---
 
@@ -78,7 +78,7 @@ bash scripts/train_cod.sh 4 29502 fixmatch 10p cod_dinov2_small
 # 强基线：原版 UniMatch-V2 (TPAMI 2025)
 bash scripts/train_cod.sh 4 29503 unimatch_v2 10p cod_dinov2_small
 
-# 本文第 4 章完整方法：UniMatch-V2-COD (M1 + M2 + M3)
+# 本文第 4 章完整方法：UniMatch-V2-COD (ASDC + Freq-LKA + DySample + CODStructureLoss)
 bash scripts/train_cod.sh 4 29504 unimatch_v2_cod 10p cod_dinov2_small
 ```
 
