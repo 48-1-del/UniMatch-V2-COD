@@ -15,6 +15,7 @@ Usage:
 import argparse
 import os
 from pathlib import Path
+import time
 
 import numpy as np
 from PIL import Image
@@ -47,13 +48,15 @@ def strip_module_prefix(state_dict):
 
 
 @torch.no_grad()
-def evaluate_dataset(model, loader, device, save_dir=None):
+def evaluate_dataset(model, loader, device, save_dir=None, ds_name='EVAL', log_interval=200):
     model.eval()
     acc = CODMetricsAccumulator()
     if save_dir is not None:
         Path(save_dir).mkdir(parents=True, exist_ok=True)
 
-    for img, gt_mask, rel_paths in loader:
+    total = len(loader)
+    t_start = time.perf_counter()
+    for idx, (img, gt_mask, rel_paths) in enumerate(loader, start=1):
         img = img.to(device, non_blocking=True)
         logits = model(img)
         if isinstance(logits, (tuple, list)):
@@ -71,6 +74,15 @@ def evaluate_dataset(model, loader, device, save_dir=None):
             stem = Path(rel_paths[0]).stem
             out_img = Image.fromarray(np.clip(np.round(pred_np * 255.0), 0, 255).astype(np.uint8))
             out_img.save(Path(save_dir) / f'{stem}.png')
+
+        if log_interval > 0 and (idx % log_interval == 0) and idx < total:
+            elapsed = max(time.perf_counter() - t_start, 1e-6)
+            speed = idx / elapsed
+            eta = (total - idx) / speed
+            print(
+                f'[{ds_name:8s}] progress {idx:4d}/{total:4d} ({speed:.1f} img/s, eta {eta:.0f}s)',
+                flush=True,
+            )
 
     return acc.get_results(distributed=False, device=device)
 
@@ -164,12 +176,13 @@ def main():
         ds = CODSemiDataset(data_root, mode='test', size=eval_size, id_path=str(split_file), eval_size=eval_size)
         loader = DataLoader(ds, batch_size=1, shuffle=False, num_workers=2, pin_memory=(device.type == 'cuda'))
         save_sub = os.path.join(args.save_preds, ds_name) if args.save_preds else None
-        res = evaluate_dataset(model, loader, device, save_dir=save_sub)
+        res = evaluate_dataset(model, loader, device, save_dir=save_sub, ds_name=ds_name)
         all_results[ds_name] = res
         print(
             f'[{ds_name:8s}] ({res["count"]:4d} imgs) '
             f'F_beta^w: {res["F_beta_w"]:.4f} | E_phi: {res["E_phi"]:.4f} '
-            f'(max: {res["maxE_phi"]:.4f}) | S_alpha: {res["S_alpha"]:.4f} | M: {res["MAE"]:.4f}'
+            f'(max: {res["maxE_phi"]:.4f}) | S_alpha: {res["S_alpha"]:.4f} | M: {res["MAE"]:.4f}',
+            flush=True,
         )
 
     if all_results:
