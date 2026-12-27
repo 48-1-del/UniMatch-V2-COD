@@ -198,19 +198,30 @@ class AgreementThresholding:
 
 
 class ComplementaryMutualConsistency(nn.Module):
-    """Module 3: Symmetric JS Mutual Consistency on Non-CutMix Uncertain Pixels.
+    """Module 3 (Option B): Teacher-Anchored Asymmetric Complementary Consistency.
 
-    Leverages UniMatch-V2's complementary channel-dropout streams (masks M and 1-M)
+    Exploits UniMatch-V2's complementary channel-dropout streams (masks M and 1-M)
     on pixels where the two strong views share the exact same underlying image
-    (`cutmix_box1 == 0 & cutmix_box2 == 0`) AND where the teacher did not pass
-    the confidence threshold (`~valid_orig`). This focuses regularization strictly
-    on ambiguous camouflaged contours without trusting noisy low-confidence labels.
+    (`cutmix_box1 == 0 & cutmix_box2 == 0`) AND the EMA teacher is uncertain
+    (`~valid_orig`). Unlike naive symmetric JS (which pulls an intact branch down
+    toward background on small camouflaged targets and explodes late in training when
+    divided by shrinking `n_pix`), this variant:
+    1. Elects the more confident branch as peer teacher only when it reaches
+       `conf >= peer_conf_thresh` AND agrees with the clean EMA teacher (`mask_w`);
+    2. Supervises strictly one-way (`stop_grad` on winner) weighted by confidence;
+    3. Normalizes by total valid image pixels (`ignore_mask != 255`), matching `loss_u`.
     """
 
-    def __init__(self, eps: float = 1e-6, min_uncertain_pixels: int = 16):
+    def __init__(
+        self,
+        eps: float = 1e-6,
+        min_uncertain_pixels: int = 16,
+        peer_conf_thresh: float = 0.75,
+    ):
         super().__init__()
         self.eps = eps
         self.min_uncertain_pixels = min_uncertain_pixels
+        self.peer_conf_thresh = peer_conf_thresh
 
     def forward(
         self,
@@ -220,23 +231,44 @@ class ComplementaryMutualConsistency(nn.Module):
         cutmix_box2: torch.Tensor,
         valid_orig: torch.Tensor,
         ignore_mask: torch.Tensor,
+        probs_u_w: torch.Tensor = None,
     ) -> torch.Tensor:
+        valid_region = ignore_mask != 255
         uncertain_mask = (
-            (ignore_mask != 255)
+            valid_region
             & (cutmix_box1 == 0)
             & (cutmix_box2 == 0)
             & (~valid_orig)
         )
-        n_pix = int(uncertain_mask.sum().item())
-        if n_pix < self.min_uncertain_pixels:
-            return pred_u_s1.sum() * 0.0
 
-        p1 = torch.softmax(pred_u_s1, dim=1).clamp(min=self.eps, max=1.0 - self.eps)
-        p2 = torch.softmax(pred_u_s2, dim=1).clamp(min=self.eps, max=1.0 - self.eps)
-        p_mid = (0.5 * (p1 + p2)).clamp(min=self.eps, max=1.0 - self.eps)
+        with torch.no_grad():
+            p1_ng = torch.softmax(pred_u_s1.float(), dim=1).clamp(min=self.eps, max=1.0 - self.eps)
+            p2_ng = torch.softmax(pred_u_s2.float(), dim=1).clamp(min=self.eps, max=1.0 - self.eps)
+            conf1, arg1 = p1_ng.max(dim=1)
+            conf2, arg2 = p2_ng.max(dim=1)
 
-        kl1 = (p1 * (torch.log(p1) - torch.log(p_mid))).sum(dim=1)
-        kl2 = (p2 * (torch.log(p2) - torch.log(p_mid))).sum(dim=1)
-        js_map = 0.5 * (kl1 + kl2)
+            if probs_u_w is not None:
+                mask_w = probs_u_w.detach().argmax(dim=1)
+                agree1 = arg1 == mask_w
+                agree2 = arg2 == mask_w
+            else:
+                agree1 = torch.ones_like(arg1, dtype=torch.bool)
+                agree2 = torch.ones_like(arg2, dtype=torch.bool)
 
-        return (js_map * uncertain_mask.float()).sum() / float(n_pix)
+            m12 = uncertain_mask & (conf1 >= conf2) & (conf1 >= self.peer_conf_thresh) & agree1
+            m21 = uncertain_mask & (conf2 > conf1) & (conf2 >= self.peer_conf_thresh) & agree2
+
+            w12 = ((conf1 - 0.5) * 2.0).clamp(0.0, 1.0) * m12.float()
+            w21 = ((conf2 - 0.5) * 2.0).clamp(0.0, 1.0) * m21.float()
+
+        active_pixels = int((m12 | m21).sum().item())
+        if active_pixels < self.min_uncertain_pixels:
+            return pred_u_s1.sum() * 0.0 + pred_u_s2.sum() * 0.0
+
+        log_p1 = F.log_softmax(pred_u_s1.float(), dim=1)
+        log_p2 = F.log_softmax(pred_u_s2.float(), dim=1)
+        kl_12 = (p1_ng * (torch.log(p1_ng) - log_p2)).sum(dim=1)
+        kl_21 = (p2_ng * (torch.log(p2_ng) - log_p1)).sum(dim=1)
+
+        denom = valid_region.float().sum().clamp(min=1.0)
+        return (kl_12 * w12 + kl_21 * w21).sum() / denom

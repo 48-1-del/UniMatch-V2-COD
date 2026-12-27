@@ -323,6 +323,7 @@ def main():
     if use_mutual_consist:
         mutual_consist = ComplementaryMutualConsistency(
             min_uncertain_pixels=int(cfg.get('mutual_min_pixels', 16)),
+            peer_conf_thresh=float(cfg.get('mutual_peer_conf', 0.75)),
         )
     mutual_weight = float(cfg.get('mutual_loss_weight', 0.10))
     u_weight = float(cfg.get('unsup_loss_weight', 1.0))
@@ -584,10 +585,16 @@ def main():
                     )
                     loss_u = 0.5 * (loss_u_s1 + loss_u_s2)
 
-                    # Module 3: Complementary-view mutual JS consistency on non-CutMix uncertain contours
+                    # Module 3 (Option B): Teacher-anchored asymmetric peer consistency on non-CutMix uncertain pixels
                     if mutual_consist is not None:
                         loss_m = mutual_consist(
-                            pred_u_s1, pred_u_s2, cutmix_box1, cutmix_box2, valid_orig, ignore_mask
+                            pred_u_s1,
+                            pred_u_s2,
+                            cutmix_box1,
+                            cutmix_box2,
+                            valid_orig,
+                            ignore_mask,
+                            probs_u_w=probs_u_w,
                         )
                     else:
                         loss_m = torch.tensor(0.0, device=device)

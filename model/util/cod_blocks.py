@@ -27,21 +27,32 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+def _make_gn(channels: int, max_groups: int = 8) -> nn.GroupNorm:
+    """Pick the largest GroupNorm group count <= max_groups dividing channels."""
+    for g in range(min(max_groups, channels), 0, -1):
+        if channels % g == 0:
+            return nn.GroupNorm(g, channels)
+    return nn.GroupNorm(1, channels)
+
+
 class ASDCModule(nn.Module):
     """Module 1: Anisotropic Strip & Dilated Context Module (CVPR 2020 + ASPP).
 
     Refines deep DPT projection maps (`layer_3_rn`, `layer_4_rn`) with multi-scale
     dilated depthwise context and orthogonal 1D strip pooling, protected by a
     zero-initialized residual projection (`out = x + res_proj(fused)`).
+    Uses GroupNorm by default to avoid SyncBatchNorm stats contamination under
+    small micro-batches and UniMatch-V2 `comp_drop` dual-mode forwards.
     """
 
-    def __init__(self, channels: int, norm_layer=nn.BatchNorm2d):
+    def __init__(self, channels: int, norm_layer=None):
         super().__init__()
         mid_channels = max(16, channels // 4)
+        mk_norm = _make_gn if norm_layer is None else norm_layer
 
         self.branch_local = nn.Sequential(
             nn.Conv2d(channels, mid_channels, kernel_size=1, bias=False),
-            norm_layer(mid_channels),
+            mk_norm(mid_channels),
             nn.ReLU(inplace=True),
         )
 
@@ -51,7 +62,7 @@ class ASDCModule(nn.Module):
                 groups=channels, bias=False,
             ),
             nn.Conv2d(channels, mid_channels, kernel_size=1, bias=False),
-            norm_layer(mid_channels),
+            mk_norm(mid_channels),
             nn.ReLU(inplace=True),
         )
 
@@ -61,29 +72,29 @@ class ASDCModule(nn.Module):
                 groups=channels, bias=False,
             ),
             nn.Conv2d(channels, mid_channels, kernel_size=1, bias=False),
-            norm_layer(mid_channels),
+            mk_norm(mid_channels),
             nn.ReLU(inplace=True),
         )
 
         self.strip_h_conv = nn.Sequential(
             nn.Conv2d(channels, mid_channels, kernel_size=(3, 1), padding=(1, 0), bias=False),
-            norm_layer(mid_channels),
+            mk_norm(mid_channels),
             nn.ReLU(inplace=True),
         )
         self.strip_v_conv = nn.Sequential(
             nn.Conv2d(channels, mid_channels, kernel_size=(1, 3), padding=(0, 1), bias=False),
-            norm_layer(mid_channels),
+            mk_norm(mid_channels),
             nn.ReLU(inplace=True),
         )
         self.strip_fuse = nn.Sequential(
             nn.Conv2d(mid_channels, mid_channels, kernel_size=3, padding=1, bias=False),
-            norm_layer(mid_channels),
+            mk_norm(mid_channels),
             nn.ReLU(inplace=True),
         )
 
         self.fuse = nn.Sequential(
             nn.Conv2d(mid_channels * 4, channels, kernel_size=1, bias=False),
-            norm_layer(channels),
+            mk_norm(channels),
             nn.ReLU(inplace=True),
         )
 
@@ -127,8 +138,8 @@ class LKAResidualUnit(nn.Module):
         self.conv1 = nn.Conv2d(features, features, kernel_size=3, stride=1, padding=1, bias=True)
         self.conv2 = nn.Conv2d(features, features, kernel_size=3, stride=1, padding=1, bias=True)
         if self.bn:
-            self.bn1 = nn.BatchNorm2d(features)
-            self.bn2 = nn.BatchNorm2d(features)
+            self.bn1 = _make_gn(features)
+            self.bn2 = _make_gn(features)
 
         self.dw_local = nn.Conv2d(
             features, features, kernel_size=5, padding=2, groups=features, bias=False
@@ -274,8 +285,10 @@ class SGAFFFusionBlock(nn.Module):
     - `LKAResidualUnit` (VAN / LKA, CVMJ 2023) for large-receptive-field refinement;
     - Semantic Spatial Attention Gate (Attention U-Net, MIDL 2018) suppressing shallow
       background clutter textures using top-down semantics;
-    - Multi-Scale Channel Attention Fusion (AFF / MS-CAM, WACV 2021) with scale-preserving
-      convex weighting `2*M*X + 2*(1-M)*Y_gated` (exact `X + 0.88*Y` scale at step 0).
+    - Multi-Scale Channel Attention Fusion (AFF / MS-CAM, WACV 2021) injected around
+      the baseline skip addition `base = output + res` via a zero-initialized `fuse_proj`
+      (`output = base + fuse_proj(refined - base)`), guaranteeing exact step-0 identity
+      with vanilla `FeatureFusionBlock` and GroupNorm invariance across `comp_drop`.
     """
 
     def __init__(
@@ -307,39 +320,41 @@ class SGAFFFusionBlock(nn.Module):
             hid = max(16, features // 2)
             self.gate_x = nn.Sequential(
                 nn.Conv2d(features, hid, kernel_size=1, bias=False),
-                nn.BatchNorm2d(hid),
+                _make_gn(hid),
             )
             self.gate_y = nn.Sequential(
                 nn.Conv2d(features, hid, kernel_size=1, bias=False),
-                nn.BatchNorm2d(hid),
+                _make_gn(hid),
             )
             self.gate_psi = nn.Sequential(
                 nn.ReLU(inplace=True),
                 nn.Conv2d(hid, 1, kernel_size=1, bias=True),
             )
             nn.init.normal_(self.gate_psi[-1].weight, std=0.01)
-            nn.init.constant_(self.gate_psi[-1].bias, 2.0)
+            nn.init.constant_(self.gate_psi[-1].bias, 0.0)
 
             mid = max(16, features // 4)
             self.local_att = nn.Sequential(
                 nn.Conv2d(features, mid, kernel_size=1, bias=False),
-                nn.BatchNorm2d(mid),
+                _make_gn(mid),
                 nn.ReLU(inplace=True),
-                nn.Conv2d(mid, features, kernel_size=1, bias=False),
-                nn.BatchNorm2d(features),
+                nn.Conv2d(mid, features, kernel_size=1, bias=True),
             )
             self.global_att = nn.Sequential(
                 nn.AdaptiveAvgPool2d(1),
                 nn.Conv2d(features, mid, kernel_size=1, bias=False),
-                nn.BatchNorm2d(mid),
+                _make_gn(mid),
                 nn.ReLU(inplace=True),
-                nn.Conv2d(mid, features, kernel_size=1, bias=False),
-                nn.BatchNorm2d(features),
+                nn.Conv2d(mid, features, kernel_size=1, bias=True),
             )
-            nn.init.zeros_(self.local_att[-1].weight)
+            nn.init.normal_(self.local_att[-1].weight, std=0.01)
             nn.init.zeros_(self.local_att[-1].bias)
-            nn.init.zeros_(self.global_att[-1].weight)
+            nn.init.normal_(self.global_att[-1].weight, std=0.01)
             nn.init.zeros_(self.global_att[-1].bias)
+
+            self.fuse_proj = nn.Conv2d(features, features, kernel_size=1, bias=True)
+            nn.init.zeros_(self.fuse_proj.weight)
+            nn.init.zeros_(self.fuse_proj.bias)
 
         self.resConfUnit2 = LKAResidualUnit(features, activation, bn)
 
@@ -349,6 +364,7 @@ class SGAFFFusionBlock(nn.Module):
             if not self.has_skip:
                 raise RuntimeError('SGAFFFusionBlock received 2 inputs but has_skip=False')
             res = self.resConfUnit1(xs[1])
+            base = output + res
             psi = torch.sigmoid(self.gate_psi(self.gate_x(output) + self.gate_y(res)))
             res_gated = res * psi
 
@@ -357,7 +373,8 @@ class SGAFFFusionBlock(nn.Module):
             if self.capture_maps:
                 self.last_gate = psi.detach()
                 self.last_aff = aff_w.mean(dim=1, keepdim=True).detach()
-            output = 2.0 * aff_w * output + 2.0 * (1.0 - aff_w) * res_gated
+            refined = 2.0 * aff_w * output + 2.0 * (1.0 - aff_w) * res_gated
+            output = base + self.fuse_proj(refined - base)
 
         output = self.resConfUnit2(output)
 
