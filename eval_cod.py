@@ -97,8 +97,9 @@ def main():
     parser.add_argument('--use-ema', action='store_true', help='Load model_ema weights from checkpoint if available')
     parser.add_argument('--eval-size', type=int, default=None, help='Override evaluation size (multiple of 14)')
     parser.add_argument('--save-preds', type=str, default=None, help='Directory to save predicted probability PNGs')
-    parser.add_argument('--vanilla', action='store_true', help='Force vanilla DPT decoder (no ASDC/FreqLKA/DySample)')
+    parser.add_argument('--vanilla', action='store_true', help='Force vanilla DPT decoder (no ASDC/SGAFF/FreqLKA/DySample)')
     parser.add_argument('--no-asdc', action='store_true', help='Force disable ASDC module when building DPT')
+    parser.add_argument('--no-sgaff', action='store_true', help='Force disable SGAFF fusion blocks')
     parser.add_argument('--no-freq-lka', action='store_true', help='Force disable Freq-LKA fusion blocks')
     parser.add_argument('--no-dysample', action='store_true', help='Force disable DySample upsampling head')
     parser.add_argument('--device', type=str, default='cuda' if torch.cuda.is_available() else 'cpu')
@@ -122,6 +123,7 @@ def main():
 
     if args.vanilla:
         use_asdc = False
+        use_sgaff = False
         use_freq_lka = False
         use_dysample = False
         proj_dim = 0
@@ -129,14 +131,18 @@ def main():
         arch_cfg = ckpt.get('arch_cfg', {}) if isinstance(ckpt, dict) else {}
         if arch_cfg:
             use_asdc = bool(arch_cfg.get('use_asdc', False))
+            use_sgaff = bool(arch_cfg.get('use_sgaff', False))
             use_freq_lka = bool(arch_cfg.get('use_freq_lka', False))
             use_dysample = bool(arch_cfg.get('use_dysample', False))
         else:
             use_asdc = any('asdc3.' in k or 'asdc4.' in k for k in clean_state)
-            use_freq_lka = any('alpf_gen.' in k or 'lka_proj.' in k for k in clean_state)
+            use_sgaff = any('gate_psi.' in k or 'local_att.' in k for k in clean_state)
+            use_freq_lka = (not use_sgaff) and any('alpf_gen.' in k or 'lka_proj.' in k for k in clean_state)
             use_dysample = any('upsample_head.' in k for k in clean_state)
         if args.no_asdc:
             use_asdc = False
+        if args.no_sgaff:
+            use_sgaff = False
         if args.no_freq_lka:
             use_freq_lka = False
         if args.no_dysample:
@@ -144,8 +150,8 @@ def main():
         proj_dim = cfg.get('proj_dim', 64) if any('proj_head.' in k for k in clean_state) else 0
 
     print(
-        f'[INFO] Decoder arch: ASDC={use_asdc} | Freq-LKA={use_freq_lka} | '
-        f'DySample={use_dysample} | proj_dim={proj_dim}'
+        f'[INFO] Decoder arch: ASDC={use_asdc} | SGAFF={use_sgaff} | '
+        f'Freq-LKA={use_freq_lka} | DySample={use_dysample} | proj_dim={proj_dim}'
     )
 
     size_key = cfg['backbone'].split('_')[-1]
@@ -155,6 +161,7 @@ def main():
         proj_dim=proj_dim,
         use_asdc=use_asdc,
         use_freq_lka=use_freq_lka,
+        use_sgaff=use_sgaff,
         use_dysample=use_dysample,
     )
     missing, unexpected = model.load_state_dict(clean_state, strict=False)

@@ -5,11 +5,27 @@ import torch.nn.functional as F
 
 from model.backbone.dinov2 import DINOv2
 from model.util.blocks import FeatureFusionBlock, _make_scratch
-from model.util.cod_blocks import ASDCModule, DySample2D, FreqLKAFusionBlock
+from model.util.cod_blocks import ASDCModule, DySample2D, FreqLKAFusionBlock, SGAFFFusionBlock
 
 
-def _make_fusion_block(features, use_bn, size=None, use_freq_lka=False, has_skip=True):
-    cls = FreqLKAFusionBlock if use_freq_lka else FeatureFusionBlock
+def _make_fusion_block(
+    features,
+    use_bn,
+    size=None,
+    use_freq_lka=False,
+    use_sgaff=False,
+    has_skip=True,
+):
+    if use_sgaff:
+        cls = SGAFFFusionBlock
+        is_custom = True
+    elif use_freq_lka:
+        cls = FreqLKAFusionBlock
+        is_custom = True
+    else:
+        cls = FeatureFusionBlock
+        is_custom = False
+
     kwargs = dict(
         deconv=False,
         bn=use_bn,
@@ -17,7 +33,7 @@ def _make_fusion_block(features, use_bn, size=None, use_freq_lka=False, has_skip
         align_corners=True,
         size=size,
     )
-    if use_freq_lka:
+    if is_custom:
         kwargs['has_skip'] = has_skip
     return cls(features, nn.ReLU(False), **kwargs)
 
@@ -33,11 +49,13 @@ class DPTHead(nn.Module):
         proj_dim=0,
         use_asdc=False,
         use_freq_lka=False,
+        use_sgaff=False,
         use_dysample=False,
     ):
         super(DPTHead, self).__init__()
         self.use_asdc = use_asdc
         self.use_freq_lka = use_freq_lka
+        self.use_sgaff = use_sgaff
         self.use_dysample = use_dysample
         
         self.projects = nn.ModuleList([
@@ -86,16 +104,16 @@ class DPTHead(nn.Module):
             self.asdc4 = ASDCModule(features)
         
         self.scratch.refinenet1 = _make_fusion_block(
-            features, use_bn, use_freq_lka=use_freq_lka, has_skip=True
+            features, use_bn, use_freq_lka=use_freq_lka, use_sgaff=use_sgaff, has_skip=True
         )
         self.scratch.refinenet2 = _make_fusion_block(
-            features, use_bn, use_freq_lka=use_freq_lka, has_skip=True
+            features, use_bn, use_freq_lka=use_freq_lka, use_sgaff=use_sgaff, has_skip=True
         )
         self.scratch.refinenet3 = _make_fusion_block(
-            features, use_bn, use_freq_lka=use_freq_lka, has_skip=True
+            features, use_bn, use_freq_lka=use_freq_lka, use_sgaff=use_sgaff, has_skip=True
         )
         self.scratch.refinenet4 = _make_fusion_block(
-            features, use_bn, use_freq_lka=use_freq_lka, has_skip=False
+            features, use_bn, use_freq_lka=use_freq_lka, use_sgaff=use_sgaff, has_skip=False
         )
 
         self.scratch.output_conv = nn.Sequential(
@@ -168,6 +186,7 @@ class DPT(nn.Module):
         proj_dim=0,
         use_asdc=False,
         use_freq_lka=False,
+        use_sgaff=False,
         use_dysample=False,
     ):
         super(DPT, self).__init__()
@@ -191,6 +210,7 @@ class DPT(nn.Module):
             proj_dim=proj_dim,
             use_asdc=use_asdc,
             use_freq_lka=use_freq_lka,
+            use_sgaff=use_sgaff,
             use_dysample=use_dysample,
         )
         

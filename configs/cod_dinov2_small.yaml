@@ -12,7 +12,8 @@ num_workers: 4
 
 # Optimization settings (Multi-GPU DDP: 2~4 GPUs)
 epochs: 80
-batch_size: 4               # Per GPU (x4 GPUs = 16 labeled + 16 unlabeled per step)
+batch_size: 2               # Per GPU (safe for 11GB GPUs; x4 GPUs x grad_accum=2 -> effective batch 16)
+grad_accum: 2               # Micro-batch gradient accumulation steps
 supervised_batch_size: 8    # Per GPU for --method supervised
 supervised_nsample: 3636    # Align labeled-only iterations per epoch with 10% semi-supervised
 lr: 0.000005                # Backbone LR (5e-6); decoder uses lr * lr_multi = 2e-4
@@ -28,15 +29,21 @@ lock_backbone: False
 conf_thresh: 0.95
 unsup_loss_weight: 1.0
 
-# Chapter 4 Semi-Supervised COD Modules (Arrangement A: Decoder Architecture + CODStructureLoss)
+# Chapter 4 Semi-Supervised COD Modules (Route B: 100% distinct from Ch.3 SRFNet)
 # Network Module 1 (4.2.1): Anisotropic Strip & Dilated Context Module (ASDC)
 use_asdc: True
 
-# Network Module 2 (4.2.2): Freq-LKA Fusion Decoder + DySample Upsampling Head
-use_freq_lka: True
+# Network Module 2 (4.2.2): Semantic-Gated Attentional Fusion (SGAFF) + DySample Head
+use_sgaff: True
+use_freq_lka: False
 use_dysample: True
 
-# Loss (4.2.3): Proven CODStructureLoss on labeled masks (clean vanilla 0.95 unlabeled branch)
+# Semi-Supervised Module (4.2.3): Complementary-View Mutual JS Consistency on <0.95 Uncertain Pixels
+use_mutual_consist: True
+mutual_min_pixels: 16
+mutual_loss_weight: 0.10
+
+# Loss (4.2.4): CODStructureLoss on labeled masks (clean vanilla 0.95 unlabeled branch)
 use_cod_loss: True
 boundary_weight: 2.0
 iou_weight: 0.3
@@ -44,13 +51,10 @@ unsup_boundary_weight: 0.0
 unsup_dice_weight: 0.0
 unsup_dice_min_fg: 32
 
-# Optional semi-supervised extras (off by default in round 1; enable explicitly if desired)
+# Legacy optional extras (kept disabled to preserve 0.95 pseudo-label purity)
 use_flip_purify: False
 flip_pixel_gamma: 1.0
 use_agree_thresh: False
 fg_agree_thresh: 0.90
 fg_agree_diff: 0.10
-use_mutual_consist: False
-mutual_min_pixels: 16
-mutual_loss_weight: 0.10
 use_proto_contrast: False

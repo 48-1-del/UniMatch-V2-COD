@@ -1,27 +1,28 @@
 #!/usr/bin/env python3
-"""Unified Semi-Supervised Camouflaged Object Detection (COD) Training Script (Arrangement A).
+"""Unified Semi-Supervised Camouflaged Object Detection (COD) Training Script (Route B).
 
 Built on UniMatch-V2 (TPAMI 2025, DINOv2 + DPT + Complementary Channel Dropout),
-with genuine non-COD architectural upgrades inside DPTHead + proven CODStructureLoss:
+completely distinct from Chapter 3 SRFNet (zero FFT/edge priors), featuring:
 
 Methods (`--method`):
-  - supervised      : Labeled-only lower bound (or 100% full-supervised upper bound)
+  - supervised      : Labeled-only lower bound (or --with-cod-arch 100% upper bound)
   - fixmatch        : EMA-Teacher weak-to-strong consistency baseline
   - unimatch_v2     : Vanilla UniMatch-V2 baseline adapted to binary COD
-  - unimatch_v2_cod : Proposed Chapter 4 method (Arrangement A):
-                      * Net Module 1 (`--no-asdc`): ASDC (Anisotropic Strip & Dilated
-                        Context, Strip Pooling CVPR 2020 + ASPP) on deep projections
-                      * Net Module 2 (`--no-freq-lka`, `--no-dysample`): Freq-LKA
-                        Decoder (VAN/LKA CVMJ 2023 + FreqFusion CVPR 2024 ALPF/AHPF
-                        fusion blocks) + DySample (ICCV 2023) dynamic upsampling head
+  - unimatch_v2_cod : Proposed Chapter 4 method (Route B):
+                      * Net Module 1 (`--no-asdc`): ASDC (Strip Pooling CVPR 2020 + ASPP)
+                      * Net Module 2 (`--no-sgaff`, `--no-dysample`): SGAFF Decoder
+                        (VAN/LKA CVMJ 2023 + Attention U-Net Gate MIDL 2018 + AFF/MS-CAM
+                        WACV 2021) + DySample (ICCV 2023) dynamic point-sampling head
+                      * Semi-Supervised (`--no-mutual-consist`): Complementary-View Mutual
+                        JS Consistency on low-confidence (<0.95) uncertain pixels
                       * Loss (`--no-cod-loss`): CODStructureLoss (wbce + 0.3 * wiou)
-                      * Optional semi-supervised mutual JS (`--with-mutual-consist`,
-                        disabled by default in round 1 for clean architectural ablation)
 """
 
 import argparse
+from contextlib import nullcontext
 from copy import deepcopy
 import logging
+import math
 import os
 import pprint
 import random
@@ -107,18 +108,30 @@ def build_parser():
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--device', type=str, default='cuda', choices=['cuda', 'cpu'])
     parser.add_argument('--max-steps', type=int, default=None, help='Optional cap on steps per epoch (for quick tests)')
-    # Architectural ablation CLI overrides (Arrangement A)
+    # Architectural ablation CLI overrides (Route B)
     parser.add_argument('--no-asdc', action='store_true', help='Disable Net Module 1 (ASDC bottleneck module)')
     parser.add_argument(
+        '--no-sgaff', action='store_true',
+        help='Disable Net Module 2a (SGAFF fusion blocks replacing FeatureFusionBlock)',
+    )
+    parser.add_argument(
         '--no-freq-lka', '--no-freq-fusion', dest='no_freq_lka', action='store_true',
-        help='Disable Net Module 2a (Freq-LKA fusion blocks replacing FeatureFusionBlock)',
+        help='Disable legacy Freq-LKA fusion blocks',
     )
     parser.add_argument('--no-dysample', action='store_true', help='Disable Net Module 2b (DySample upsampling head)')
-    # Loss & optional semi-supervised CLI overrides
+    parser.add_argument(
+        '--with-cod-arch', action='store_true',
+        help='Also enable COD decoder architecture when --method supervised is used',
+    )
+    parser.add_argument(
+        '--grad-accum', type=int, default=None,
+        help='Override gradient accumulation micro-steps from config',
+    )
+    # Loss & semi-supervised CLI overrides
     parser.add_argument('--no-cod-loss', action='store_true', help='Disable CODStructureLoss (revert to CE)')
     parser.add_argument(
         '--with-mutual-consist', action='store_true',
-        help='Enable optional complementary-view mutual JS consistency on uncertain contours',
+        help='Enable complementary-view mutual JS consistency on uncertain pixels',
     )
     parser.add_argument(
         '--no-agree-thresh', '--no-dynamic-thresh', dest='no_agree_thresh', action='store_true',
@@ -142,21 +155,31 @@ def main():
     if args.data_root is not None:
         cfg['data_root'] = args.data_root
 
+    grad_accum = max(1, int(args.grad_accum if args.grad_accum is not None else cfg.get('grad_accum', 1)))
+
     # Resolve architectural and training module flags cleanly according to --method and CLI overrides
     if args.method == 'unimatch_v2_cod':
         use_asdc = bool(cfg.get('use_asdc', True)) and (not args.no_asdc)
-        use_freq_lka = bool(cfg.get('use_freq_lka', True)) and (not args.no_freq_lka)
+        use_sgaff = bool(cfg.get('use_sgaff', True)) and (not args.no_sgaff)
+        use_freq_lka = (not use_sgaff) and bool(cfg.get('use_freq_lka', False)) and (not args.no_freq_lka)
         use_dysample = bool(cfg.get('use_dysample', True)) and (not args.no_dysample)
         use_cod_loss = bool(cfg.get('use_cod_loss', True)) and (not args.no_cod_loss)
         use_flip_purify = bool(cfg.get('use_flip_purify', False)) and (not args.no_flip_purify)
         use_agree_thresh = bool(cfg.get('use_agree_thresh', False)) and (not args.no_agree_thresh)
         use_mutual_consist = (
-            bool(cfg.get('use_mutual_consist', False)) or args.with_mutual_consist
+            bool(cfg.get('use_mutual_consist', True)) or args.with_mutual_consist
         ) and (not args.no_mutual_consist)
     elif args.method == 'supervised':
-        use_asdc = False
-        use_freq_lka = False
-        use_dysample = False
+        if args.with_cod_arch:
+            use_asdc = bool(cfg.get('use_asdc', True)) and (not args.no_asdc)
+            use_sgaff = bool(cfg.get('use_sgaff', True)) and (not args.no_sgaff)
+            use_freq_lka = (not use_sgaff) and bool(cfg.get('use_freq_lka', False)) and (not args.no_freq_lka)
+            use_dysample = bool(cfg.get('use_dysample', True)) and (not args.no_dysample)
+        else:
+            use_asdc = False
+            use_sgaff = False
+            use_freq_lka = False
+            use_dysample = False
         use_cod_loss = bool(cfg.get('use_cod_loss', True)) and (not args.no_cod_loss)
         use_flip_purify = False
         use_agree_thresh = False
@@ -164,6 +187,7 @@ def main():
     else:
         # Vanilla FixMatch / UniMatch-V2 baselines: standard DPT decoder, CE & fixed threshold
         use_asdc = False
+        use_sgaff = False
         use_freq_lka = False
         use_dysample = False
         use_cod_loss = False
@@ -184,9 +208,11 @@ def main():
         summary = {
             **cfg,
             **vars(args),
+            'grad_accum': grad_accum,
             'world_size': world_size,
             'resolved_modules': {
                 'use_asdc': use_asdc,
+                'use_sgaff': use_sgaff,
                 'use_freq_lka': use_freq_lka,
                 'use_dysample': use_dysample,
                 'use_cod_loss': use_cod_loss,
@@ -207,6 +233,7 @@ def main():
         nclass=cfg['nclass'],
         use_asdc=use_asdc,
         use_freq_lka=use_freq_lka,
+        use_sgaff=use_sgaff,
         use_dysample=use_dysample,
     )
 
@@ -364,13 +391,16 @@ def main():
         num_workers=min(2, num_workers), drop_last=False,
     )
 
-    total_iters = max(steps_per_epoch * cfg['epochs'], 1)
+    opt_steps_per_epoch = max(1, math.ceil(steps_per_epoch / grad_accum))
+    total_iters = max(opt_steps_per_epoch * cfg['epochs'], 1)
     previous_best, previous_best_ema = -1e9, -1e9
     best_epoch, best_epoch_ema = 0, 0
     start_epoch = -1
+    opt_step = 0
 
     arch_cfg = {
         'use_asdc': use_asdc,
+        'use_sgaff': use_sgaff,
         'use_freq_lka': use_freq_lka,
         'use_dysample': use_dysample,
     }
@@ -394,6 +424,7 @@ def main():
             model_ema.load_state_dict(ckpt['model_ema'])
         optimizer.load_state_dict(ckpt['optimizer'])
         start_epoch = ckpt['epoch']
+        opt_step = int(ckpt.get('opt_step', (start_epoch + 1) * opt_steps_per_epoch))
         previous_best = ckpt.get('previous_best', previous_best)
         previous_best_ema = ckpt.get('previous_best_ema', previous_best_ema)
         best_epoch = ckpt.get('best_epoch', 0)
@@ -566,9 +597,17 @@ def main():
                 ).item()
                 loss = (loss_x + u_weight * loss_u) / (1.0 + u_weight) + mutual_weight * loss_m
 
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
+            if (i % grad_accum) == 0:
+                optimizer.zero_grad()
+
+            win_start = (i // grad_accum) * grad_accum
+            win_end = min(win_start + grad_accum, steps_per_epoch)
+            accum_len = max(1, win_end - win_start)
+            is_accum_step = ((i + 1) == win_end)
+
+            sync_ctx = model.no_sync() if (distributed and not is_accum_step) else nullcontext()
+            with sync_ctx:
+                (loss / float(accum_len)).backward()
 
             total_loss.update(loss.item())
             total_loss_x.update(loss_x.item())
@@ -576,31 +615,35 @@ def main():
             total_loss_m.update(loss_m.item())
             total_mask_ratio.update(mask_ratio_val)
 
-            iters = epoch * steps_per_epoch + i
-            lr = cfg['lr'] * (1.0 - min(iters / total_iters, 0.999)) ** 0.9
-            optimizer.param_groups[0]['lr'] = lr
-            optimizer.param_groups[1]['lr'] = lr * cfg['lr_multi']
+            if is_accum_step:
+                optimizer.step()
+                lr = cfg['lr'] * (1.0 - min(opt_step / total_iters, 0.999)) ** 0.9
+                optimizer.param_groups[0]['lr'] = lr
+                optimizer.param_groups[1]['lr'] = lr * cfg['lr_multi']
 
-            # Update EMA Teacher
-            if model_ema is not None:
-                ema_ratio = min(1.0 - 1.0 / (iters + 1), cfg.get('ema_decay', 0.996))
-                with torch.no_grad():
-                    for p, p_ema in zip(model.parameters(), model_ema.parameters()):
-                        p_ema.copy_(p_ema * ema_ratio + p.detach() * (1.0 - ema_ratio))
-                    for b, b_ema in zip(model.buffers(), model_ema.buffers()):
-                        b_ema.copy_(b_ema * ema_ratio + b.detach() * (1.0 - ema_ratio))
+                # Update EMA Teacher once per optimizer step
+                if model_ema is not None:
+                    ema_ratio = min(1.0 - 1.0 / (opt_step + 1), cfg.get('ema_decay', 0.996))
+                    with torch.no_grad():
+                        for p, p_ema in zip(model.parameters(), model_ema.parameters()):
+                            p_ema.copy_(p_ema * ema_ratio + p.detach() * (1.0 - ema_ratio))
+                        for b, b_ema in zip(model.buffers(), model_ema.buffers()):
+                            b_ema.copy_(b_ema * ema_ratio + b.detach() * (1.0 - ema_ratio))
 
-            if rank == 0 and writer is not None:
-                writer.add_scalar('train/loss_all', loss.item(), iters)
-                writer.add_scalar('train/loss_x', loss_x.item(), iters)
-                writer.add_scalar('train/loss_u', loss_u.item(), iters)
-                writer.add_scalar('train/loss_m', loss_m.item(), iters)
-                writer.add_scalar('train/mask_ratio', mask_ratio_val, iters)
+                if rank == 0 and writer is not None:
+                    writer.add_scalar('train/loss_all', loss.item(), opt_step)
+                    writer.add_scalar('train/loss_x', loss_x.item(), opt_step)
+                    writer.add_scalar('train/loss_u', loss_u.item(), opt_step)
+                    writer.add_scalar('train/loss_m', loss_m.item(), opt_step)
+                    writer.add_scalar('train/mask_ratio', mask_ratio_val, opt_step)
+
+                opt_step += 1
 
             log_interval = max(1, steps_per_epoch // 8)
             if (i % log_interval == 0) and (rank == 0):
+                cur_lr = optimizer.param_groups[0]['lr']
                 logger.info(
-                    f'Iter {i:4d}/{steps_per_epoch} | LR: {lr:.7f} | '
+                    f'Iter {i:4d}/{steps_per_epoch} | LR: {cur_lr:.7f} | '
                     f'Loss: {total_loss.avg:.4f} (x:{total_loss_x.avg:.4f}, u:{total_loss_u.avg:.4f}, '
                     f'm:{total_loss_m.avg:.4f}) | MaskRatio: {total_mask_ratio.avg:.3f}'
                 )
@@ -647,6 +690,7 @@ def main():
                 'model': model.state_dict(),
                 'optimizer': optimizer.state_dict(),
                 'epoch': epoch,
+                'opt_step': opt_step,
                 'previous_best': previous_best,
                 'previous_best_ema': previous_best_ema,
                 'best_epoch': best_epoch,

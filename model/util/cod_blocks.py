@@ -266,6 +266,113 @@ class FreqLKAFusionBlock(nn.Module):
         return output
 
 
+class SGAFFFusionBlock(nn.Module):
+    """Route B Module 2a: Semantic-Gated Attentional Feature Fusion Block.
+
+    Replaces vanilla DPT FeatureFusionBlock without FFT/unfold overhead or overlap
+    with Chapter 3 frequency/edge priors. Combines three non-COD dense prediction blocks:
+    - `LKAResidualUnit` (VAN / LKA, CVMJ 2023) for large-receptive-field refinement;
+    - Semantic Spatial Attention Gate (Attention U-Net, MIDL 2018) suppressing shallow
+      background clutter textures using top-down semantics;
+    - Multi-Scale Channel Attention Fusion (AFF / MS-CAM, WACV 2021) with scale-preserving
+      convex weighting `2*M*X + 2*(1-M)*Y_gated` (exact `X + 0.88*Y` scale at step 0).
+    """
+
+    def __init__(
+        self,
+        features: int,
+        activation: nn.Module,
+        deconv: bool = False,
+        bn: bool = False,
+        expand: bool = False,
+        align_corners: bool = True,
+        size=None,
+        has_skip: bool = True,
+    ):
+        super().__init__()
+        self.deconv = deconv
+        self.align_corners = align_corners
+        self.expand = expand
+        self.size = size
+        self.has_skip = has_skip
+        self.capture_maps = False
+        self.last_gate = None
+        self.last_aff = None
+
+        out_features = features // 2 if expand else features
+        self.out_conv = nn.Conv2d(features, out_features, kernel_size=1, stride=1, padding=0, bias=True)
+
+        if has_skip:
+            self.resConfUnit1 = LKAResidualUnit(features, activation, bn)
+            hid = max(16, features // 2)
+            self.gate_x = nn.Sequential(
+                nn.Conv2d(features, hid, kernel_size=1, bias=False),
+                nn.BatchNorm2d(hid),
+            )
+            self.gate_y = nn.Sequential(
+                nn.Conv2d(features, hid, kernel_size=1, bias=False),
+                nn.BatchNorm2d(hid),
+            )
+            self.gate_psi = nn.Sequential(
+                nn.ReLU(inplace=True),
+                nn.Conv2d(hid, 1, kernel_size=1, bias=True),
+            )
+            nn.init.normal_(self.gate_psi[-1].weight, std=0.01)
+            nn.init.constant_(self.gate_psi[-1].bias, 2.0)
+
+            mid = max(16, features // 4)
+            self.local_att = nn.Sequential(
+                nn.Conv2d(features, mid, kernel_size=1, bias=False),
+                nn.BatchNorm2d(mid),
+                nn.ReLU(inplace=True),
+                nn.Conv2d(mid, features, kernel_size=1, bias=False),
+                nn.BatchNorm2d(features),
+            )
+            self.global_att = nn.Sequential(
+                nn.AdaptiveAvgPool2d(1),
+                nn.Conv2d(features, mid, kernel_size=1, bias=False),
+                nn.BatchNorm2d(mid),
+                nn.ReLU(inplace=True),
+                nn.Conv2d(mid, features, kernel_size=1, bias=False),
+                nn.BatchNorm2d(features),
+            )
+            nn.init.zeros_(self.local_att[-1].weight)
+            nn.init.zeros_(self.local_att[-1].bias)
+            nn.init.zeros_(self.global_att[-1].weight)
+            nn.init.zeros_(self.global_att[-1].bias)
+
+        self.resConfUnit2 = LKAResidualUnit(features, activation, bn)
+
+    def forward(self, *xs, size=None) -> torch.Tensor:
+        output = xs[0]
+        if len(xs) == 2:
+            if not self.has_skip:
+                raise RuntimeError('SGAFFFusionBlock received 2 inputs but has_skip=False')
+            res = self.resConfUnit1(xs[1])
+            psi = torch.sigmoid(self.gate_psi(self.gate_x(output) + self.gate_y(res)))
+            res_gated = res * psi
+
+            z = output + res_gated
+            aff_w = torch.sigmoid(self.local_att(z) + self.global_att(z))
+            if self.capture_maps:
+                self.last_gate = psi.detach()
+                self.last_aff = aff_w.mean(dim=1, keepdim=True).detach()
+            output = 2.0 * aff_w * output + 2.0 * (1.0 - aff_w) * res_gated
+
+        output = self.resConfUnit2(output)
+
+        if (size is None) and (self.size is None):
+            modifier = {'scale_factor': 2}
+        elif size is None:
+            modifier = {'size': self.size}
+        else:
+            modifier = {'size': size}
+
+        output = F.interpolate(output, **modifier, mode='bilinear', align_corners=self.align_corners)
+        output = self.out_conv(output)
+        return output
+
+
 class DySample2D(nn.Module):
     """Module 2b: Content-Aware Dynamic Point Sampling Upsampler (ICCV 2023).
 

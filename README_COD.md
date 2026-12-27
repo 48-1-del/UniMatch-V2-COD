@@ -4,18 +4,20 @@
 
 ---
 
-## 一、 第 4 章核心创新模块与代码对应关系（编排 A：解码器结构改造）
+## 一、 第 4 章核心创新模块与代码对应关系（路线 B：去频域化语义融合 + 半监督不确定性一致性）
 
-所有结构模块均实现于 [`model/util/cod_blocks.py`](model/util/cod_blocks.py) 并集成进 [`model/semseg/dpt.py`](model/semseg/dpt.py) 的 `DPTHead`，损失与可选一致性函数位于 [`util/cod_semi_modules.py`](util/cod_semi_modules.py)，支持独立命令行开关直接对应毕业论文第 4 章消融表：
+所有结构模块均实现于 [`model/util/cod_blocks.py`](model/util/cod_blocks.py) 并集成进 [`model/semseg/dpt.py`](model/semseg/dpt.py) 的 `DPTHead`，半监督一致性与损失函数位于 [`util/cod_semi_modules.py`](util/cod_semi_modules.py)，支持独立命令行开关直接对应毕业论文第 4 章消融表：
 
 1. **4.2.1 模块一：各向异性条带-多尺度空洞上下文增强模块 (`ASDCModule`, `--no-asdc`)**
    - 借鉴通用场景解析 **Strip Pooling (CVPR 2020)** 与 **ASPP**，加在编码器投影后的深层语义特征 `layer_3_rn` / `layer_4_rn` 上；
-   - 并行局部 1×1、空洞深度可分离卷积（$d=2,4$）与水平/垂直 1D 条带池化分支，采用零初始化残差投影，打破 ViT 方形窗口局限，强化细长/遮挡伪装目标轮廓提取。
-2. **4.2.2 模块二：频域自适应-大核解码器与动态点采样头 (`FreqLKAFusionBlock` + `DySample2D`, `--no-freq-lka` / `--no-dysample`)**
-   - 彻底替换 `DPTHead` 原版 `FeatureFusionBlock`：将内部 `ResidualConvUnit` 升级为 **VAN-LKA (CVMJ 2023)** 大核分解注意力（`DW5×5 → DW5×5(d=3) → PW1×1`），并用 **FreqFusion (CVPR 2024)** 思想的空间自适应低通平滑（ALPF）+ 自适应高通边界提取（AHPF）+ 语义背景门控取代原版盲目相加 `output + res`；
-   - 末端引入 **DySample (ICCV 2023)** 动态点采样上采样替换固定双线性插值输出头，保持纤细伪装轮廓精度。
-3. **4.2.3 损失函数设计：`CODStructureLoss` (`--no-cod-loss`)**
-   - 采用边缘加权交叉熵与前景加权 Soft IoU（`wbce + 0.3 * wiou`），保留原版纯净 `0.95` 无标签置信度过滤与互补通道 Dropout 一致性。
+   - 并行局部 1×1、空洞深度可分离卷积（$d=2,4$）与水平/垂直 1D 条带池化分支，采用零初始化残差投影，强化细长与局部遮挡伪装目标上下文聚合。
+2. **4.2.2 模块二：语义门控多尺度注意力融合与动态点采样解码器 (`SGAFFFusionBlock` + `DySample2D`, `--no-sgaff` / `--no-dysample`)**
+   - 彻底替换 `DPTHead` 原版 `FeatureFusionBlock`：内部残差单元升级为 **VAN-LKA (CVMJ 2023)** 大核分解注意力（`DW5×5 → DW5×5(d=3) → PW1×1`）；融合节点引入 **Attention U-Net (MIDL 2018)** 语义空间门控抑制浅层背景杂波，结合 **AFF / MS-CAM (WACV 2021)** 多尺度通道注意力实现尺度守恒加权融合；
+   - 末端引入 **DySample (ICCV 2023)** 动态点采样上采样替换固定双线性插值输出头，精细恢复目标轮廓。
+3. **4.2.3 模块三：互补双流不确定性像素互一致性 (`ComplementaryMutualConsistency`, `--no-mutual-consist`)**
+   - 保持严格 `0.95` 伪标签阈值纯度，针对低于 `0.95` 被原版丢弃的模糊伪装区域，利用 `UniMatch-V2` 互补通道 Dropout 双流施加对称 JS 散度互一致性正则（零推理开销）。
+4. **4.2.4 损失函数设计：`CODStructureLoss` (`--no-cod-loss`)**
+   - 有标签分支采用边缘加权交叉熵与前景加权 Soft IoU（`wbce + 0.3 * wiou`），无标签分支配合纯正高置信度 CE 与不确定性互一致性联合训练。
 
 ---
 

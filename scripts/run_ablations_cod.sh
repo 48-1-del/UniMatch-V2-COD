@@ -23,16 +23,20 @@ bash scripts/train_cod.sh "${NGPUS}" 29513 unimatch_v2 "${SPLIT}" "${CONFIG_NAME
 
 # 4. Ablation A (+Loss only): Vanilla DPT + CODStructureLoss
 bash scripts/train_cod.sh "${NGPUS}" 29514 unimatch_v2_cod "${SPLIT}" "${CONFIG_NAME}" \
-    --no-asdc --no-freq-lka --no-dysample
+    --no-asdc --no-sgaff --no-dysample --no-mutual-consist
 
-# 5. Ablation B (+4.2.1 ASDC + Loss): ASDC Bottleneck + CODStructureLoss
+# 5. Ablation B (+4.2.1 ASDC): ASDC + CODStructureLoss
 bash scripts/train_cod.sh "${NGPUS}" 29515 unimatch_v2_cod "${SPLIT}" "${CONFIG_NAME}" \
-    --no-freq-lka --no-dysample
+    --no-sgaff --no-dysample --no-mutual-consist
 
-# 6. Ablation C (+4.2.2 Freq-LKA + DySample + Loss): Freq-LKA Decoder + DySample + CODStructureLoss
+# 6. Ablation C (+4.2.1 ASDC + 4.2.2a SGAFF): w/o DySample & Mutual JS
 bash scripts/train_cod.sh "${NGPUS}" 29516 unimatch_v2_cod "${SPLIT}" "${CONFIG_NAME}" \
-    --no-asdc
+    --no-dysample --no-mutual-consist
 
-# 7. Full Chapter 4 Method (4.2.1 ASDC + 4.2.2 Freq-LKA & DySample + 4.2.3 CODStructureLoss)
-bash scripts/train_cod.sh "${NGPUS}" 29517 unimatch_v2_cod "${SPLIT}" "${CONFIG_NAME}"
+# 7. Ablation D (+All Net Modules): ASDC + SGAFF + DySample + Loss (w/o Mutual JS)
+bash scripts/train_cod.sh "${NGPUS}" 29517 unimatch_v2_cod "${SPLIT}" "${CONFIG_NAME}" \
+    --no-mutual-consist
+
+# 8. Full Chapter 4 Method (Route B: ASDC + SGAFF + DySample + Mutual JS + CODStructureLoss)
+bash scripts/train_cod.sh "${NGPUS}" 29518 unimatch_v2_cod "${SPLIT}" "${CONFIG_NAME}"
 
